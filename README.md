@@ -8,7 +8,7 @@ Git operations are delegated to the `git` command, so authentication uses your e
 
 ## Status
 
-M1 (skeleton): opens one repository and lists its commits (no graph lines yet).
+M2 (graph): opens one repository and shows its commit graph (lanes, merges, ref labels).
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -21,7 +21,9 @@ cargo build --release
 ```
 
 - The path may be anywhere inside a repository; the nearest ancestor containing `.git` is used.
-- `r` reloads the history.
+- Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` page, `Home` / `End` jump,
+  `y` copies the selected commit hash, `r` reloads the history. Clicking a row also selects it.
+- The window must have focus to receive keys.
 - `TGG_TIMING=1` prints the time until the first frame to stderr.
 - A system Japanese font is loaded automatically (Ubuntu: Noto Sans CJK, Takao, ...).
 
