@@ -1,0 +1,21 @@
+[package]
+name = "tiny-git-graph"
+version = "0.1.0"
+edition = "2021"
+description = "A lightweight keyboard-driven Git graph client"
+
+[[bin]]
+name = "tgg"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

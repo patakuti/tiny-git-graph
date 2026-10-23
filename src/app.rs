@@ -1,0 +1,157 @@
+use eframe::egui;
+use crate::git::parse::{Commit, RefLabel};
+use crate::job::{Job, JobOutput, JobRunner};
+use std::path::PathBuf;
+
+const PAGE_SIZE: usize = 500;
+/// Start loading the next page when the viewport is this close to the end.
+const PREFETCH_ROWS: usize = 100;
+
+pub struct App {
+    runner: JobRunner,
+    repo: Option<PathBuf>,
+    generation: u64,
+    commits: Vec<Commit>,
+    has_more: bool,
+    loading: bool,
+    error: Option<String>,
+    status: String,
+    selected: usize,
+    started: std::time::Instant,
+    first_frame_logged: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, repo: Option<PathBuf>, started: std::time::Instant) -> Self {
+        let font = crate::fonts::install_japanese_font(&cc.egui_ctx);
+        let mut app = Self {
+            runner: JobRunner::new(cc.egui_ctx.clone()),
+            repo,
+            generation: 0,
+            commits: Vec::new(),
+            has_more: false,
+            loading: false,
+            error: None,
+            status: String::new(),
+            selected: 0,
+            started,
+            first_frame_logged: false,
+        };
+        if font.is_none() {
+            app.status = "No Japanese font found; CJK text may not display.".into();
+        }
+        app.runner.spawn(None, Job::CheckGit);
+        app.reload();
+        app
+    }
+
+    /// Reloads from the first commit. Bumps the generation so stale results are ignored.
+    fn reload(&mut self) {
+        self.generation += 1;
+        self.commits.clear();
+        self.has_more = false;
+        self.selected = 0;
+        self.error = None;
+        self.request_page(0, true);
+    }
+
+    fn request_page(&mut self, offset: usize, reset: bool) {
+        let Some(repo) = self.repo.clone() else { return };
+        self.loading = true;
+        self.runner.spawn(Some(self.generation), Job::LoadLog { repo, offset, page_size: PAGE_SIZE, reset });
+    }
+
+    fn poll_jobs(&mut self) {
+        while let Some(res) = self.runner.try_recv() {
+            if res.generation.is_some_and(|g| g != self.generation) {
+                continue;
+            }
+            match res.output {
+                Ok(JobOutput::Log { page, reset }) => {
+                    self.loading = false;
+                    self.has_more = page.has_more;
+                    if reset {
+                        self.commits = page.commits;
+                    } else {
+                        self.commits.extend(page.commits);
+                    }
+                }
+                Ok(JobOutput::GitVersion(v)) => self.status = v,
+                Err(e) => {
+                    self.loading = false;
+                    self.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            if std::env::var_os("TGG_TIMING").is_some() {
+                eprintln!("first frame: {:?} after process start", self.started.elapsed());
+            }
+        }
+        self.poll_jobs();
+
+        if ui.input(|i| i.key_pressed(egui::Key::R)) {
+            self.reload();
+        }
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                match &self.repo {
+                    Some(r) => ui.label(r.display().to_string()),
+                    None => ui.label("No repository (pass a path as an argument)"),
+                };
+                if self.loading {
+                    ui.spinner();
+                }
+                ui.label(format!("{} commits", self.commits.len()));
+                ui.label(&self.status);
+            });
+        });
+
+        if let Some(err) = self.error.clone() {
+            egui::Panel::bottom("error").show(ui, |ui| {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            });
+        }
+
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            let row_h = ui.text_style_height(&egui::TextStyle::Body);
+            let total = self.commits.len();
+            let out = egui::ScrollArea::both().auto_shrink(false).show_rows(ui, row_h, total, |ui, range| {
+                for i in range.clone() {
+                    commit_row(ui, &self.commits[i]);
+                }
+                range.end
+            });
+            if self.has_more && !self.loading && out.inner + PREFETCH_ROWS >= total {
+                self.request_page(total, false);
+            }
+        });
+    }
+}
+
+fn commit_row(ui: &mut egui::Ui, c: &Commit) {
+    ui.horizontal(|ui| {
+        let labels: Vec<String> = c
+            .refs
+            .iter()
+            .map(|r| match r {
+                RefLabel::Head => "HEAD".to_string(),
+                RefLabel::LocalBranch(b) | RefLabel::RemoteBranch(b) => b.clone(),
+                RefLabel::Tag(t) => format!("tag: {t}"),
+            })
+            .collect();
+        ui.monospace(&c.id[..c.id.len().min(7)]);
+        if !labels.is_empty() {
+            ui.label(egui::RichText::new(format!("[{}]", labels.join(", "))).strong());
+        }
+        ui.label(&c.subject);
+        ui.weak(format!("{}  {}", c.author, c.date));
+    });
+}
