@@ -1,6 +1,8 @@
-use eframe::egui;
-use crate::git::parse::{Commit, RefLabel};
+use crate::git::parse::Commit;
+use crate::graph::{GraphRow, Layout};
 use crate::job::{Job, JobOutput, JobRunner};
+use crate::ui::graph_view::GraphView;
+use eframe::egui;
 use std::path::PathBuf;
 
 const PAGE_SIZE: usize = 500;
@@ -12,11 +14,15 @@ pub struct App {
     repo: Option<PathBuf>,
     generation: u64,
     commits: Vec<Commit>,
+    rows: Vec<GraphRow>,
+    layout: Layout,
+    view: GraphView,
+    /// Commit to re-select after a reload replaces the list.
+    reselect: Option<String>,
     has_more: bool,
     loading: bool,
     error: Option<String>,
     status: String,
-    selected: usize,
     started: std::time::Instant,
     first_frame_logged: bool,
 }
@@ -29,11 +35,14 @@ impl App {
             repo,
             generation: 0,
             commits: Vec::new(),
+            rows: Vec::new(),
+            layout: Layout::new(),
+            view: GraphView::default(),
+            reselect: None,
             has_more: false,
             loading: false,
             error: None,
             status: String::new(),
-            selected: 0,
             started,
             first_frame_logged: false,
         };
@@ -45,12 +54,11 @@ impl App {
         app
     }
 
-    /// Reloads from the first commit. Bumps the generation so stale results are ignored.
+    /// Reloads from the first commit, keeping the old list on screen until the new one arrives.
+    /// Bumps the generation so results of in-flight loads are ignored.
     fn reload(&mut self) {
         self.generation += 1;
-        self.commits.clear();
-        self.has_more = false;
-        self.selected = 0;
+        self.reselect = self.commits.get(self.view.selected()).map(|c| c.id.clone());
         self.error = None;
         self.request_page(0, true);
     }
@@ -59,6 +67,26 @@ impl App {
         let Some(repo) = self.repo.clone() else { return };
         self.loading = true;
         self.runner.spawn(Some(self.generation), Job::LoadLog { repo, offset, page_size: PAGE_SIZE, reset });
+    }
+
+    fn add_commits(&mut self, new: Vec<Commit>, reset: bool) {
+        if reset {
+            self.commits.clear();
+            self.rows.clear();
+            self.layout = Layout::new();
+        }
+        for c in &new {
+            self.rows.push(self.layout.push(&c.id, &c.parents));
+        }
+        self.commits.extend(new);
+        if reset {
+            let index = self
+                .reselect
+                .take()
+                .and_then(|id| self.commits.iter().position(|c| c.id == id))
+                .unwrap_or(0);
+            self.view.select(index, self.commits.len());
+        }
     }
 
     fn poll_jobs(&mut self) {
@@ -70,11 +98,7 @@ impl App {
                 Ok(JobOutput::Log { page, reset }) => {
                     self.loading = false;
                     self.has_more = page.has_more;
-                    if reset {
-                        self.commits = page.commits;
-                    } else {
-                        self.commits.extend(page.commits);
-                    }
+                    self.add_commits(page.commits, reset);
                 }
                 Ok(JobOutput::GitVersion(v)) => self.status = v,
                 Err(e) => {
@@ -96,6 +120,10 @@ impl eframe::App for App {
         }
         self.poll_jobs();
 
+        if let Some(hash) = self.view.handle_keys(ui.ctx(), &self.commits) {
+            self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
+            ui.ctx().copy_text(hash);
+        }
         if ui.input(|i| i.key_pressed(egui::Key::R)) {
             self.reload();
         }
@@ -121,37 +149,11 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            let row_h = ui.text_style_height(&egui::TextStyle::Body);
+            let out = self.view.show(ui, &self.commits, &self.rows, self.layout.max_lanes());
             let total = self.commits.len();
-            let out = egui::ScrollArea::both().auto_shrink(false).show_rows(ui, row_h, total, |ui, range| {
-                for i in range.clone() {
-                    commit_row(ui, &self.commits[i]);
-                }
-                range.end
-            });
-            if self.has_more && !self.loading && out.inner + PREFETCH_ROWS >= total {
+            if self.has_more && !self.loading && out.visible_end + PREFETCH_ROWS >= total {
                 self.request_page(total, false);
             }
         });
     }
-}
-
-fn commit_row(ui: &mut egui::Ui, c: &Commit) {
-    ui.horizontal(|ui| {
-        let labels: Vec<String> = c
-            .refs
-            .iter()
-            .map(|r| match r {
-                RefLabel::Head => "HEAD".to_string(),
-                RefLabel::LocalBranch(b) | RefLabel::RemoteBranch(b) => b.clone(),
-                RefLabel::Tag(t) => format!("tag: {t}"),
-            })
-            .collect();
-        ui.monospace(&c.id[..c.id.len().min(7)]);
-        if !labels.is_empty() {
-            ui.label(egui::RichText::new(format!("[{}]", labels.join(", "))).strong());
-        }
-        ui.label(&c.subject);
-        ui.weak(format!("{}  {}", c.author, c.date));
-    });
 }

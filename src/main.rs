@@ -4,7 +4,9 @@
 mod app;
 mod fonts;
 mod git;
+mod graph;
 mod job;
+mod ui;
 
 use std::path::{Path, PathBuf};
 
