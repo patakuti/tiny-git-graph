@@ -1,6 +1,7 @@
 //! Runs git work on background threads and hands results back to the UI thread.
 
 use crate::git::log::{load_page, Page};
+use crate::git::ops::{self, PullOutcome};
 use crate::git::refs::{checkout, list_branches, Branch};
 use crate::git::{CliGit, Git, GitError};
 use crate::repos;
@@ -14,6 +15,8 @@ pub enum Job {
     LoadBranches { repo: PathBuf },
     /// `locals` are the local branch names known when the picker was opened.
     Checkout { repo: PathBuf, branch: Branch, locals: Vec<String> },
+    Fetch { repo: PathBuf },
+    Pull { repo: PathBuf },
     ScanRepos { roots: Vec<PathBuf>, extra: Vec<PathBuf>, depth: usize },
     CheckGit,
 }
@@ -24,6 +27,8 @@ pub enum JobKind {
     Log,
     Branches,
     Checkout,
+    Fetch,
+    Pull,
     Scan,
     Git,
 }
@@ -34,6 +39,8 @@ impl Job {
             Job::LoadLog { .. } => JobKind::Log,
             Job::LoadBranches { .. } => JobKind::Branches,
             Job::Checkout { .. } => JobKind::Checkout,
+            Job::Fetch { .. } => JobKind::Fetch,
+            Job::Pull { .. } => JobKind::Pull,
             Job::ScanRepos { .. } => JobKind::Scan,
             Job::CheckGit => JobKind::Git,
         }
@@ -45,6 +52,10 @@ pub enum JobOutput {
     Branches(Vec<Branch>),
     /// Name of the local branch now checked out.
     Switched(String),
+    /// A remote operation finished; the text is a short summary for the status bar.
+    OpDone(String),
+    /// A remote operation was deliberately not run; the text says why.
+    OpSkipped(String),
     Repos(Vec<PathBuf>),
     GitVersion(String),
 }
@@ -92,6 +103,14 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
         }
         Job::LoadBranches { repo } => list_branches(git, &repo).map(JobOutput::Branches),
         Job::Checkout { repo, branch, locals } => checkout(git, &repo, &branch, &locals).map(JobOutput::Switched),
+        Job::Fetch { repo } => ops::fetch(git, &repo).map(JobOutput::OpDone),
+        Job::Pull { repo } => ops::pull(git, &repo).map(|o| match o {
+            PullOutcome::FastForwarded => JobOutput::OpDone("Pulled (fast-forward)".to_string()),
+            PullOutcome::UpToDate => JobOutput::OpDone("Already up to date".to_string()),
+            PullOutcome::NoUpstream => JobOutput::OpSkipped(
+                "Pull unavailable: the current branch has no upstream (not pushed yet, or HEAD is detached)".to_string(),
+            ),
+        }),
         Job::ScanRepos { roots, extra, depth } => Ok(JobOutput::Repos(repos::discover(&roots, &extra, depth))),
         Job::CheckGit => {
             let out = git.run(std::path::Path::new("."), &["--version"])?;

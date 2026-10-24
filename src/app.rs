@@ -211,10 +211,35 @@ impl App {
         self.runner.spawn(Some(self.generation), Job::LoadBranches { repo });
     }
 
+    /// Starts fetch or pull on the current repository. Only one repository-changing operation runs at a time.
+    fn start_remote_op(&mut self, kind: JobKind) {
+        let Some(repo) = self.repo.clone() else { return };
+        if self.is_busy() {
+            return;
+        }
+        let (name, status, job) = match kind {
+            JobKind::Fetch => ("fetch", "Fetching...", Job::Fetch { repo }),
+            _ => ("pull", "Pulling...", Job::Pull { repo }),
+        };
+        self.status = status.to_string();
+        self.op = Some(name.to_string());
+        self.runner.spawn(Some(self.generation), job);
+    }
+
+    /// Reports a running operation in the status bar; true if one is running.
+    fn is_busy(&mut self) -> bool {
+        match &self.op {
+            Some(op) => {
+                self.status = format!("Busy: {op} in progress");
+                true
+            }
+            None => false,
+        }
+    }
+
     fn checkout(&mut self, branch: Branch, locals: Vec<String>) {
         let Some(repo) = self.repo.clone() else { return };
-        if let Some(op) = &self.op {
-            self.status = format!("Busy: {op} in progress");
+        if self.is_busy() {
             return;
         }
         if branch.kind == BranchKind::Local && branch.is_head {
@@ -283,17 +308,34 @@ impl App {
                         *kind = PickerKind::Branch(branches);
                     }
                 }
+                Ok(JobOutput::OpDone(summary)) => {
+                    let what = if self.op.as_deref() == Some("fetch") { "Fetch" } else { "Pull" };
+                    self.op = None;
+                    self.status = format!("{what}: {summary}");
+                    self.reload();
+                }
+                Ok(JobOutput::OpSkipped(why)) => {
+                    // Nothing changed, so there is nothing to reload and no error to show.
+                    self.op = None;
+                    self.status = why;
+                }
                 Ok(JobOutput::Switched(name)) => {
                     self.op = None;
                     self.status = format!("Switched to {name}");
                     self.reload();
                 }
                 Err(e) => match res.kind {
-                    JobKind::Checkout => {
+                    JobKind::Checkout | JobKind::Fetch | JobKind::Pull => {
+                        let what = match res.kind {
+                            JobKind::Checkout => "Checkout",
+                            JobKind::Fetch => "Fetch",
+                            _ => "Pull",
+                        };
                         self.op = None;
-                        self.status = "Checkout failed".into();
+                        self.status = format!("{what} failed");
+                        // Reload first: it clears the error, which is set right after.
                         self.reload();
-                        self.error = Some(e.to_string());
+                        self.error = Some(e.user_message());
                     }
                     JobKind::Scan => self.scanning = false,
                     JobKind::Branches => {
@@ -303,7 +345,7 @@ impl App {
                     }
                     JobKind::Log | JobKind::Git => {
                         self.loading = false;
-                        self.error = Some(e.to_string());
+                        self.error = Some(e.user_message());
                     }
                 },
             }
@@ -382,12 +424,14 @@ impl App {
         if self.picker.is_some() {
             self.handle_picker();
         } else {
-            let (repo_picker, branch_picker, reload, esc) = ui.input(|i| {
+            let (repo_picker, branch_picker, reload, esc, fetch, pull) = ui.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::B),
                     (i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::CTRL)) && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
+                    i.modifiers.is_none() && i.key_pressed(egui::Key::F),
+                    i.modifiers.is_none() && i.key_pressed(egui::Key::P),
                 )
             });
             if repo_picker {
@@ -396,6 +440,10 @@ impl App {
                 self.open_branch_picker();
             } else if reload {
                 self.reload();
+            } else if fetch {
+                self.start_remote_op(JobKind::Fetch);
+            } else if pull {
+                self.start_remote_op(JobKind::Pull);
             } else if esc {
                 self.error = None;
             }
@@ -672,5 +720,109 @@ mod tests {
         git(&f.work, &["switch", "-q", "-c", "external-b"]);
         h.press(Key::R, Modifiers::NONE);
         h.settle("r reload", |a| on(a, "external-b"));
+    }
+
+    /// Another clone of the fixture's remote, used to advance it behind the app's back.
+    fn peer_pushes(f: &Fixture, subject: &str) {
+        let proj = f.work.parent().unwrap();
+        let peer = proj.join("peer-clone");
+        if !peer.exists() {
+            git(proj, &["clone", "-q", "remote.git", "peer-clone"]);
+        }
+        git(&peer, &["pull", "-q", "--ff-only"]);
+        commit(&peer, subject);
+        git(&peer, &["push", "-q", "origin", "main"]);
+    }
+
+    fn has_subject(a: &App, subject: &str) -> bool {
+        a.commits.iter().any(|c| c.subject == subject)
+    }
+
+    #[test]
+    fn f_fetches_and_shows_the_new_remote_commit() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        peer_pushes(&f, "from peer");
+        assert!(!has_subject(&h.app, "from peer"));
+
+        h.press(Key::F, Modifiers::NONE);
+        assert!(h.app.op.is_some(), "an operation is shown as running right after the key");
+        h.settle("fetch finished", |a| a.op.is_none() && a.status.starts_with("Fetch:"));
+        h.settle("graph reloaded", |a| has_subject(a, "from peer"));
+        assert_eq!(head_branch(&f.work), "main");
+        assert!(h.app.error.is_none());
+        // fetch alone leaves the checked out branch where it was
+        assert!(!h.app.commits.iter().any(|c| c.subject == "from peer" && c.is_head()));
+    }
+
+    #[test]
+    fn p_fast_forwards_the_current_branch() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        peer_pushes(&f, "from peer");
+
+        h.press(Key::P, Modifiers::NONE);
+        h.settle("pull finished", |a| a.op.is_none() && a.status.starts_with("Pull:"));
+        h.settle("graph reloaded", |a| a.commits.iter().any(|c| c.subject == "from peer" && c.is_head()));
+        assert!(h.app.error.is_none());
+    }
+
+    #[test]
+    fn p_on_diverged_history_shows_git_error_and_changes_nothing() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        commit(&f.work, "local side");
+        peer_pushes(&f, "remote side");
+        let before = git(&f.work, &["rev-parse", "HEAD"]);
+
+        h.press(Key::P, Modifiers::NONE);
+        h.settle("pull finished", |a| a.op.is_none() && a.status == "Pull failed");
+        let err = h.app.error.clone().expect("an error is shown");
+        assert!(err.contains("fast-forward"), "{err}");
+        assert_eq!(git(&f.work, &["rev-parse", "HEAD"]), before);
+        assert!(!f.work.join(".git/MERGE_HEAD").exists());
+
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.error.is_none());
+    }
+
+    #[test]
+    fn a_second_operation_is_refused_while_one_is_running() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.app.op = Some("fetch".to_string());
+        h.press(Key::P, Modifiers::NONE);
+        assert_eq!(h.app.status, "Busy: fetch in progress");
+        assert_eq!(h.app.op.as_deref(), Some("fetch"), "no new operation was started");
+    }
+
+    #[test]
+    fn f_and_p_typed_into_a_picker_do_not_trigger_operations() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::P, Modifiers::CTRL);
+        h.type_text("fp");
+        assert!(h.app.op.is_none());
+        assert!(h.app.picker.is_some());
+    }
+
+    #[test]
+    fn p_on_a_branch_without_upstream_only_explains_why() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        git(&f.work, &["switch", "-q", "-c", "unpushed"]);
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("reloaded", |a| a.commits.iter().any(|c| c.is_head() && c.refs.contains(&crate::git::parse::RefLabel::LocalBranch("unpushed".into()))));
+
+        h.press(Key::P, Modifiers::NONE);
+        h.settle("pull skipped", |a| a.op.is_none() && a.status.starts_with("Pull unavailable"));
+        assert!(h.app.error.is_none(), "no error panel for a skipped pull");
+        assert_eq!(head_branch(&f.work), "unpushed");
     }
 }
