@@ -19,8 +19,8 @@ fn main() -> eframe::Result {
         "tgg",
         eframe::NativeOptions::default(),
         Box::new(move |cc| {
-            let font_missing = fonts::install_japanese_font(&cc.egui_ctx).is_none();
-            let app = app::App::new(cc.egui_ctx.clone(), config::Dirs::detect(), repo, started, font_missing);
+            let mut app = app::App::new(cc.egui_ctx.clone(), config::Dirs::detect(), repo, started);
+            app.apply_appearance(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

@@ -8,7 +8,8 @@ Git operations are delegated to the `git` command, so authentication uses your e
 
 ## Status
 
-M4 (remote operations): commit graph (lanes, merges, ref labels), fuzzy repository and branch switchers, fetch and fast-forward pull.
+Commit graph (lanes, merges, ref labels), fuzzy repository and branch switchers, fetch and fast-forward pull,
+dark / light theme. Developed and tested on Ubuntu; Windows is not verified yet.
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -27,6 +28,7 @@ cargo build --release
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
+- `?` (or `F1`) shows the key list.
 - `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches).
   Type to filter, `Up` / `Down` to move, `Enter` to choose, `Esc` to close. `Ctrl+R` in the repository picker rescans.
 - Choosing a remote branch without a local counterpart creates a tracking branch. If git refuses the switch
@@ -43,11 +45,27 @@ cargo build --release
 roots = ["~/src", "D:/work"]   # scanned for repositories (default: ["~/CCROOT"])
 repos = ["~/dotfiles"]         # registered directly
 scan_depth = 3                 # folder levels below each root
+page_size = 500                # commits loaded per git log call (50-5000)
+font_size = 14.0               # base text size in points (8-40)
+theme = "dark"                 # "dark" or "light"
+font_path = ""                 # font file for Japanese text; empty = look in the usual system places
+max_graph_lanes = 16           # lanes beyond this are drawn on the last lane (1-64)
 ```
+
+Out-of-range numbers are clamped. Key bindings are not configurable yet.
 
 The repository list is cached (`~/.cache/tgg/repos.toml`) and only rescanned with `Ctrl+R`;
 recent repositories are kept in `~/.local/share/tgg/state.toml`.
 Set `TGG_HOME=<dir>` to keep all three files in one folder (handy for trying tgg without touching real settings).
+
+## Release build
+
+```
+cargo build --release     # target/release/tgg (tgg.exe on Windows), a single executable
+```
+
+On Ubuntu the release binary is about 9.6 MB and the window appears within about 60 ms of launch
+(measured under Xvfb including loading a 19 MB CJK font).
 
 ## Tests
 

@@ -4,7 +4,14 @@ use directories::{BaseDirs, ProjectDirs};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Folders scanned for repositories. A leading `~` is expanded.
@@ -13,11 +20,39 @@ pub struct Config {
     pub repos: Vec<String>,
     /// How many directory levels below each root are scanned.
     pub scan_depth: usize,
+    /// Commits loaded per `git log` call.
+    pub page_size: usize,
+    /// Base text size in points.
+    pub font_size: f32,
+    pub theme: Theme,
+    /// A font file to use for Japanese text; empty means "look in the usual system places".
+    pub font_path: String,
+    /// Lanes beyond this are drawn squeezed into the last lane.
+    pub max_graph_lanes: usize,
+}
+
+impl Config {
+    /// Pulls out-of-range values back into a usable range instead of rejecting the whole file.
+    fn clamped(mut self) -> Self {
+        self.page_size = self.page_size.clamp(50, 5000);
+        self.font_size = if self.font_size.is_finite() { self.font_size.clamp(8.0, 40.0) } else { 14.0 };
+        self.max_graph_lanes = self.max_graph_lanes.clamp(1, 64);
+        self
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { roots: vec!["~/CCROOT".to_string()], repos: Vec::new(), scan_depth: 3 }
+        Self {
+            roots: vec!["~/CCROOT".to_string()],
+            repos: Vec::new(),
+            scan_depth: 3,
+            page_size: 500,
+            font_size: 14.0,
+            theme: Theme::Dark,
+            font_path: String::new(),
+            max_graph_lanes: 16,
+        }
     }
 }
 
@@ -26,7 +61,7 @@ impl Default for Config {
 pub fn load(path: &Path) -> (Config, Option<String>) {
     match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str(&text) {
-            Ok(c) => (c, None),
+            Ok(c) => (Config::clamped(c), None),
             Err(e) => (Config::default(), Some(format!("{}: {}", path.display(), e.message()))),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
@@ -83,6 +118,32 @@ impl Dirs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_settings_are_read_and_out_of_range_values_clamped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "theme = \"light\"\nfont_size = 200.0\npage_size = 1\nmax_graph_lanes = 0\nfont_path = \"/x/y.ttf\"\n",
+        )
+        .unwrap();
+        let (c, err) = load(&p);
+        assert!(err.is_none());
+        assert_eq!(c.theme, Theme::Light);
+        assert_eq!((c.font_size, c.page_size, c.max_graph_lanes), (40.0, 50, 1));
+        assert_eq!(c.font_path, "/x/y.ttf");
+    }
+
+    #[test]
+    fn unknown_theme_is_reported_not_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "theme = \"blue\"\n").unwrap();
+        let (c, err) = load(&p);
+        assert_eq!(c, Config::default());
+        assert!(err.is_some());
+    }
 
     #[test]
     fn missing_file_gives_defaults() {
