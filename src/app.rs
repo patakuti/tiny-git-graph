@@ -1,4 +1,4 @@
-use crate::config::{self, Config, Dirs};
+use crate::config::{self, Config, Dirs, Theme};
 use crate::git::parse::Commit;
 use crate::git::refs::{Branch, BranchKind};
 use crate::graph::{GraphRow, Layout};
@@ -6,11 +6,11 @@ use crate::job::{Job, JobKind, JobOutput, JobRunner};
 use crate::repos::{self, Cache};
 use crate::state::State;
 use crate::ui::graph_view::GraphView;
+use crate::ui::help;
 use crate::ui::picker::{Picker, PickerEvent, PickerItem};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-const PAGE_SIZE: usize = 500;
 /// Start loading the next page when the viewport is this close to the end.
 const PREFETCH_ROWS: usize = 100;
 
@@ -48,6 +48,7 @@ pub struct App {
     /// A repository-changing operation in progress (only one at a time).
     op: Option<String>,
     picker: Option<ActivePicker>,
+    help_open: bool,
     error: Option<String>,
     status: String,
     started: std::time::Instant,
@@ -64,7 +65,6 @@ impl App {
         dirs: Option<Dirs>,
         arg_repo: Option<PathBuf>,
         started: std::time::Instant,
-        font_missing: bool,
     ) -> Self {
         let (config, config_error) = match &dirs {
             Some(d) => config::load(&d.config),
@@ -72,6 +72,7 @@ impl App {
         };
         let state = dirs.as_ref().map(|d| State::load(&d.state)).unwrap_or_default();
         let cached = dirs.as_ref().and_then(|d| Cache::load(&d.cache));
+        let max_graph_lanes = config.max_graph_lanes;
 
         let mut app = Self {
             runner: JobRunner::new(ctx.clone()),
@@ -87,20 +88,18 @@ impl App {
             commits: Vec::new(),
             rows: Vec::new(),
             layout: Layout::new(),
-            view: GraphView::default(),
+            view: GraphView::new(max_graph_lanes),
             reselect: None,
             has_more: false,
             loading: false,
             op: None,
             picker: None,
+            help_open: false,
             error: None,
             status: String::new(),
             started,
             first_frame_logged: false,
         };
-        if font_missing {
-            app.status = "No Japanese font found; CJK text may not display.".into();
-        }
         if let Some(e) = config_error {
             app.error = Some(format!("Invalid config, using defaults: {e}"));
         }
@@ -124,6 +123,28 @@ impl App {
         app
     }
 
+    /// Applies theme, text size and the Japanese font from the config. Not part of `new` so tests
+    /// do not load a large font file for every app instance.
+    pub fn apply_appearance(&mut self, ctx: &egui::Context) {
+        ctx.set_theme(match self.config.theme {
+            Theme::Dark => egui::ThemePreference::Dark,
+            Theme::Light => egui::ThemePreference::Light,
+        });
+        let size = self.config.font_size;
+        ctx.all_styles_mut(|style| {
+            for (text_style, font) in style.text_styles.iter_mut() {
+                font.size = match text_style {
+                    egui::TextStyle::Heading => size * 1.3,
+                    egui::TextStyle::Small => size * 0.85,
+                    _ => size,
+                };
+            }
+        });
+        if crate::fonts::install_japanese_font(ctx, &self.config.font_path).is_none() {
+            self.status = "No Japanese font found; CJK text may not display.".into();
+        }
+    }
+
     fn start_scan(&mut self) {
         let roots = self.config.roots.iter().map(|r| config::expand_tilde(r)).collect();
         let extra = self.config.repos.iter().map(|r| config::expand_tilde(r)).collect();
@@ -145,7 +166,7 @@ impl App {
         self.commits.clear();
         self.rows.clear();
         self.layout = Layout::new();
-        self.view = GraphView::default();
+        self.view = GraphView::new(self.config.max_graph_lanes);
         self.reselect = None;
         self.has_more = false;
         self.error = None;
@@ -178,7 +199,7 @@ impl App {
     fn request_page(&mut self, offset: usize, reset: bool) {
         let Some(repo) = self.repo.clone() else { return };
         self.loading = true;
-        self.runner.spawn(Some(self.generation), Job::LoadLog { repo, offset, page_size: PAGE_SIZE, reset });
+        self.runner.spawn(Some(self.generation), Job::LoadLog { repo, offset, page_size: self.config.page_size, reset });
     }
 
     fn repo_picker_items(&self, ordered: &[PathBuf]) -> Vec<PickerItem> {
@@ -421,10 +442,19 @@ impl App {
         }
         self.poll_jobs();
 
-        if self.picker.is_some() {
+        if self.help_open {
+            let close = ui.input(|i| {
+                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1)
+            });
+            if close {
+                self.help_open = false;
+            } else {
+                help::show(ui.ctx());
+            }
+        } else if self.picker.is_some() {
             self.handle_picker();
         } else {
-            let (repo_picker, branch_picker, reload, esc, fetch, pull) = ui.input(|i| {
+            let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help) = ui.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::B),
@@ -432,9 +462,13 @@ impl App {
                     i.key_pressed(egui::Key::Escape),
                     i.modifiers.is_none() && i.key_pressed(egui::Key::F),
                     i.modifiers.is_none() && i.key_pressed(egui::Key::P),
+                    // `?` needs Shift on most layouts, so modifiers are not checked here.
+                    i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
                 )
             });
-            if repo_picker {
+            if show_help {
+                self.help_open = true;
+            } else if repo_picker {
                 self.open_repo_picker();
             } else if branch_picker {
                 self.open_branch_picker();
@@ -550,7 +584,7 @@ mod tests {
     impl Harness {
         fn new(dirs: &Dirs, arg: Option<PathBuf>) -> Self {
             let ctx = egui::Context::default();
-            let app = App::new(ctx.clone(), Some(dirs.clone()), arg, Instant::now(), false);
+            let app = App::new(ctx.clone(), Some(dirs.clone()), arg, Instant::now());
             let mut h = Self { ctx, app };
             h.frame(vec![]);
             h
@@ -824,5 +858,33 @@ mod tests {
         h.settle("pull skipped", |a| a.op.is_none() && a.status.starts_with("Pull unavailable"));
         assert!(h.app.error.is_none(), "no error panel for a skipped pull");
         assert_eq!(head_branch(&f.work), "unpushed");
+    }
+
+    #[test]
+    fn question_mark_toggles_the_key_list_and_blocks_other_keys_meanwhile() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::Questionmark, Modifiers::SHIFT);
+        assert!(h.app.help_open);
+        // While the list is open, `f` must not start a fetch.
+        h.press(Key::F, Modifiers::NONE);
+        assert!(h.app.op.is_none());
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(!h.app.help_open);
+        h.press(Key::F1, Modifiers::NONE);
+        assert!(h.app.help_open);
+        h.press(Key::Questionmark, Modifiers::SHIFT);
+        assert!(!h.app.help_open);
+    }
+
+    #[test]
+    fn configured_limits_reach_the_app() {
+        let f = fixture();
+        std::fs::write(&f.dirs.config, "roots = []\npage_size = 100\nmax_graph_lanes = 4\n").unwrap();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        assert_eq!(h.app.config.page_size, 100);
+        assert_eq!(h.app.view.max_graph_lanes(), 4);
     }
 }

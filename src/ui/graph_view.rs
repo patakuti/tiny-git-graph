@@ -8,8 +8,6 @@ use eframe::egui::{
     self, epaint::CubicBezierShape, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, TextStyle, Vec2,
 };
 
-/// Lanes beyond this are drawn squeezed into the last lane.
-const MAX_GRAPH_LANES: usize = 16;
 const AUTHOR_WIDTH: f32 = 140.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +42,9 @@ pub fn labels(commit: &Commit) -> Vec<(String, LabelKind)> {
     out
 }
 
-#[derive(Default)]
 pub struct GraphView {
+    /// Lanes beyond this are drawn squeezed into the last lane.
+    max_graph_lanes: usize,
     selected: usize,
     /// Scroll position and viewport height from the previous frame.
     scroll_y: f32,
@@ -60,6 +59,22 @@ pub struct ShowOutput {
 }
 
 impl GraphView {
+    pub fn new(max_graph_lanes: usize) -> Self {
+        Self {
+            max_graph_lanes: max_graph_lanes.max(1),
+            selected: 0,
+            scroll_y: 0.0,
+            viewport_h: 0.0,
+            row_pitch: 0.0,
+            pending_scroll: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn max_graph_lanes(&self) -> usize {
+        self.max_graph_lanes
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -138,7 +153,7 @@ impl GraphView {
         ui.spacing_mut().item_spacing.y = 0.0;
         self.row_pitch = row_h;
         let lane_w = row_h * 0.8;
-        let graph_w = lane_w * max_lanes.clamp(1, MAX_GRAPH_LANES) as f32;
+        let graph_w = lane_w * max_lanes.clamp(1, self.max_graph_lanes) as f32;
         let date_w = ui.fonts_mut(|f| f.layout_no_wrap("0000-00-00 00:00".into(), font.clone(), Color32::WHITE).size().x);
 
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
@@ -157,7 +172,7 @@ impl GraphView {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, &font, lane_w, graph_w, date_w);
+                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, &font, lane_w, graph_w, date_w, self.max_graph_lanes);
             }
         });
         self.scroll_y = out.state.clamped_offset().y;
@@ -177,20 +192,22 @@ fn paint_row(
     lane_w: f32,
     graph_w: f32,
     date_w: f32,
+    max_graph_lanes: usize,
 ) {
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
+    let dark = visuals.dark_mode;
     if selected {
         painter.rect_filled(rect, 0.0, visuals.selection.bg_fill);
     } else if commit.is_head() {
-        painter.rect_filled(rect, 0.0, theme::HEAD_ROW_TINT);
+        painter.rect_filled(rect, 0.0, theme::head_row_tint(dark));
     }
 
     // Graph lines.
-    let lane_x = |lane: u16| rect.left() + lane_w * (lane as usize).min(MAX_GRAPH_LANES - 1) as f32 + lane_w / 2.0;
+    let lane_x = |lane: u16| rect.left() + lane_w * (lane as usize).min(max_graph_lanes - 1) as f32 + lane_w / 2.0;
     let (y0, ym, y1) = (rect.top(), rect.center().y, rect.bottom());
     for s in &row.segments {
-        let stroke = Stroke::new(2.0, theme::lane_color(s.color));
+        let stroke = Stroke::new(2.0, theme::lane_color(s.color, dark));
         let (ya, yb) = match s.half {
             Half::Top => (y0, ym),
             Half::Bottom => (ym, y1),
@@ -210,7 +227,7 @@ fn paint_row(
         }
     }
     let node = Pos2::new(lane_x(row.node_lane), ym);
-    let color = theme::lane_color(row.node_color);
+    let color = theme::lane_color(row.node_color, dark);
     if commit.is_head() {
         painter.circle_filled(node, 5.0, visuals.extreme_bg_color);
         painter.circle_stroke(node, 5.0, Stroke::new(2.5, color));

@@ -21,11 +21,14 @@ const CANDIDATES: &[&str] = &[
 #[cfg(not(any(target_os = "linux", windows)))]
 const CANDIDATES: &[&str] = &[];
 
-/// Installs the first readable candidate. Returns the path used, or None.
-pub fn install_japanese_font(ctx: &egui::Context) -> Option<&'static str> {
-    let (path, data) = CANDIDATES
-        .iter()
-        .find_map(|p| std::fs::read(Path::new(p)).ok().map(|d| (*p, d)))?;
+/// Installs the configured font, else the first readable system candidate. Returns the path used, or None.
+pub fn install_japanese_font(ctx: &egui::Context, custom: &str) -> Option<String> {
+    // A configured font wins; if it cannot be read, fall back to the system candidates.
+    let custom = (!custom.is_empty()).then(|| custom.to_string());
+    let (path, data) = custom
+        .into_iter()
+        .chain(CANDIDATES.iter().map(|p| p.to_string()))
+        .find_map(|p| std::fs::read(Path::new(&p)).ok().map(|d| (p, d)))?;
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("japanese".to_owned(), egui::FontData::from_owned(data).into());
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
