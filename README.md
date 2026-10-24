@@ -23,7 +23,7 @@ cargo build --release
 - The path may be anywhere inside a repository; the nearest ancestor containing `.git` is used.
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
 - Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` page, `Home` / `End` jump,
-  `y` copies the selected commit hash, `r` reloads the history. Clicking a row also selects it.
+  `y` copies the selected commit hash, `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
 - `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches).
   Type to filter, `Up` / `Down` to move, `Enter` to choose, `Esc` to close. `Ctrl+R` in the repository picker rescans.
 - Choosing a remote branch without a local counterpart creates a tracking branch. If git refuses the switch
