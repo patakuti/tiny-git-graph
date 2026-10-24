@@ -386,7 +386,7 @@ impl App {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::B),
-                    i.modifiers.is_none() && i.key_pressed(egui::Key::R),
+                    (i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::CTRL)) && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
                 )
             });
@@ -653,5 +653,24 @@ mod tests {
         h.press(Key::Escape, Modifiers::NONE);
         assert!(h.app.picker.is_none());
         assert_eq!(h.app.repo.as_deref(), Some(f.work.as_path()));
+    }
+
+    #[test]
+    fn reload_picks_up_a_branch_switched_by_another_tool() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        let on = |a: &App, name: &str| {
+            a.commits.iter().any(|c| c.is_head() && c.refs.contains(&crate::git::parse::RefLabel::LocalBranch(name.into())))
+        };
+        assert!(on(&h.app, "main"));
+
+        git(&f.work, &["switch", "-q", "-c", "external-a"]);
+        h.press(Key::R, Modifiers::CTRL);
+        h.settle("Ctrl+R reload", |a| on(a, "external-a"));
+
+        git(&f.work, &["switch", "-q", "-c", "external-b"]);
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("r reload", |a| on(a, "external-b"));
     }
 }
