@@ -1,6 +1,7 @@
 //! Thin layer over the `git` command. All authentication is left to git itself.
 
 pub mod log;
+pub mod ops;
 pub mod parse;
 pub mod refs;
 
@@ -30,6 +31,38 @@ impl std::fmt::Display for GitError {
     }
 }
 
+impl GitError {
+    /// True if the failure looks like missing credentials. Patterns are real messages observed on Ubuntu
+    /// (https: "terminal prompts disabled", ssh: "Permission denied (publickey)"); the rest are standard
+    /// git / ssh wording not yet observed here.
+    pub fn is_auth(&self) -> bool {
+        const PATTERNS: &[&str] = &[
+            "terminal prompts disabled",
+            "could not read username",
+            "could not read password",
+            "authentication failed",
+            "permission denied (publickey",
+            "host key verification failed",
+        ];
+        match self {
+            GitError::Failed { stderr, .. } => {
+                let s = stderr.to_lowercase();
+                PATTERNS.iter().any(|p| s.contains(p))
+            }
+            _ => false,
+        }
+    }
+
+    /// The message for the user, with a next step when credentials are the problem.
+    pub fn user_message(&self) -> String {
+        if self.is_auth() {
+            format!("{self}\nAuthenticate once in a terminal (e.g. run `git fetch` there), then try again.")
+        } else {
+            self.to_string()
+        }
+    }
+}
+
 pub trait Git: Send + Sync {
     /// Runs git in `repo` and returns stdout on exit code 0.
     fn run(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitError>;
@@ -43,6 +76,10 @@ impl Git for CliGit {
         cmd.args(args)
             .current_dir(repo)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Keep git's messages in English so `is_auth` can recognise them. Effect under a
+            // Japanese locale is unverified (none was installed where this was written).
+            .env("LC_MESSAGES", "C")
+            .env_remove("LANGUAGE")
             .stdin(Stdio::null());
         #[cfg(windows)]
         {
@@ -114,6 +151,19 @@ mod tests {
         assert_eq!(e.to_string(), "git exited with code 1");
         let e = GitError::Failed { code: Some(128), stderr: "fatal: nope\n".into() };
         assert_eq!(e.to_string(), "fatal: nope");
+    }
+
+    #[test]
+    fn auth_failures_are_recognised_from_real_messages() {
+        let failed = |s: &str| GitError::Failed { code: Some(128), stderr: s.into() };
+        assert!(failed("fatal: could not read Username for 'https://github.com': terminal prompts disabled").is_auth());
+        assert!(failed("git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.").is_auth());
+        assert!(!failed("fatal: unable to access 'https://x.invalid/x.git/': Could not resolve host: x.invalid").is_auth());
+        assert!(!failed("fatal: Not possible to fast-forward, aborting.").is_auth());
+        assert!(!GitError::NotFound.is_auth());
+        let msg = failed("terminal prompts disabled").user_message();
+        assert!(msg.contains("Authenticate once in a terminal"), "{msg}");
+        assert!(!failed("fatal: nope").user_message().contains("Authenticate"));
     }
 
     #[test]
