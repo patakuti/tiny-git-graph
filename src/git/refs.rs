@@ -1,0 +1,152 @@
+//! Branch listing and checkout.
+
+use super::{Git, GitError};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchKind {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Branch {
+    pub kind: BranchKind,
+    /// `main` for local branches, `origin/main` for remote ones.
+    pub name: String,
+    pub is_head: bool,
+}
+
+/// Parses `%(refname)%1f%(HEAD)` lines, skipping `<remote>/HEAD`.
+pub fn parse_branches(text: &str) -> Vec<Branch> {
+    text.lines()
+        .filter_map(|line| {
+            let (refname, head) = line.split_once('\x1f')?;
+            let is_head = head.trim() == "*";
+            if let Some(n) = refname.strip_prefix("refs/heads/") {
+                Some(Branch { kind: BranchKind::Local, name: n.to_string(), is_head })
+            } else {
+                let n = refname.strip_prefix("refs/remotes/")?;
+                (!n.ends_with("/HEAD")).then(|| Branch { kind: BranchKind::Remote, name: n.to_string(), is_head: false })
+            }
+        })
+        .collect()
+}
+
+pub fn list_branches(git: &dyn Git, repo: &Path) -> Result<Vec<Branch>, GitError> {
+    let out = git.run(repo, &["for-each-ref", "--format=%(refname)%1f%(HEAD)", "refs/heads", "refs/remotes"])?;
+    Ok(parse_branches(&String::from_utf8_lossy(&out)))
+}
+
+/// Local branch name for a remote branch `origin/feat/x` -> `feat/x` (up to the first `/`).
+pub fn local_name_of_remote(remote_branch: &str) -> &str {
+    remote_branch.split_once('/').map_or(remote_branch, |(_, rest)| rest)
+}
+
+/// Switches to `branch`. For a remote branch with no local counterpart in `locals`, creates a
+/// tracking branch. Uncommitted changes that block the switch make git fail; its message is returned as-is.
+pub fn checkout(git: &dyn Git, repo: &Path, branch: &Branch, locals: &[String]) -> Result<String, GitError> {
+    let target = match branch.kind {
+        BranchKind::Local => {
+            git.run(repo, &["switch", &branch.name])?;
+            branch.name.clone()
+        }
+        BranchKind::Remote => {
+            let local = local_name_of_remote(&branch.name);
+            if locals.iter().any(|l| l == local) {
+                git.run(repo, &["switch", local])?;
+            } else {
+                git.run(repo, &["switch", "--track", &branch.name])?;
+            }
+            local.to_string()
+        }
+    };
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::testutil::*;
+    use crate::git::CliGit;
+
+    #[test]
+    fn parse_skips_remote_head_and_marks_current() {
+        let text = "refs/heads/main\x1f*\nrefs/heads/feat/x\x1f \nrefs/remotes/origin/HEAD\x1f \nrefs/remotes/origin/main\x1f \n";
+        let b = parse_branches(text);
+        assert_eq!(b.len(), 3);
+        assert!(b[0].is_head && b[0].kind == BranchKind::Local);
+        assert_eq!(b[1].name, "feat/x");
+        assert_eq!(b[2], Branch { kind: BranchKind::Remote, name: "origin/main".into(), is_head: false });
+    }
+
+    #[test]
+    fn remote_to_local_name() {
+        assert_eq!(local_name_of_remote("origin/feat/x"), "feat/x");
+        assert_eq!(local_name_of_remote("origin/main"), "main");
+    }
+
+    /// bare remote + clone, with a branch that exists only on the remote
+    fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote.git");
+        let work = d.path().join("work");
+        git(d.path(), &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(d.path(), &["clone", "-q", "remote.git", "work"]);
+        commit(&work, "base");
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["switch", "-q", "-c", "feat/x"]);
+        commit(&work, "on feat");
+        git(&work, &["push", "-q", "origin", "feat/x"]);
+        git(&work, &["switch", "-q", "main"]);
+        git(&work, &["branch", "-q", "-D", "feat/x"]);
+        git(&work, &["fetch", "-q", "--all"]);
+        (d, remote, work)
+    }
+
+    #[test]
+    fn lists_local_and_remote_branches() {
+        let (_d, _r, work) = setup();
+        let b = list_branches(&CliGit, &work).unwrap();
+        let names: Vec<_> = b.iter().map(|b| (b.kind, b.name.as_str(), b.is_head)).collect();
+        assert!(names.contains(&(BranchKind::Local, "main", true)));
+        assert!(names.contains(&(BranchKind::Remote, "origin/feat/x", false)));
+        assert!(!names.iter().any(|(_, n, _)| n.ends_with("/HEAD")));
+    }
+
+    #[test]
+    fn checkout_remote_creates_tracking_branch_then_reuses_it() {
+        let (_d, _r, work) = setup();
+        let remote_branch = Branch { kind: BranchKind::Remote, name: "origin/feat/x".into(), is_head: false };
+        let name = checkout(&CliGit, &work, &remote_branch, &["main".to_string()]).unwrap();
+        assert_eq!(name, "feat/x");
+        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feat/x");
+        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "feat/x@{upstream}"]).trim(), "origin/feat/x");
+
+        git(&work, &["switch", "-q", "main"]);
+        // Now a local branch exists: it is switched to rather than re-created.
+        checkout(&CliGit, &work, &remote_branch, &["main".to_string(), "feat/x".to_string()]).unwrap();
+        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feat/x");
+    }
+
+    #[test]
+    fn checkout_fails_with_git_message_when_changes_conflict() {
+        let d = init_repo();
+        let p = d.path();
+        std::fs::write(p.join("f.txt"), "one\n").unwrap();
+        git(p, &["add", "f.txt"]);
+        commit(p, "base");
+        git(p, &["switch", "-q", "-c", "other"]);
+        std::fs::write(p.join("f.txt"), "two\n").unwrap();
+        git(p, &["commit", "-q", "-am", "change"]);
+        git(p, &["switch", "-q", "main"]);
+        std::fs::write(p.join("f.txt"), "local edit\n").unwrap();
+
+        let other = Branch { kind: BranchKind::Local, name: "other".into(), is_head: false };
+        match checkout(&CliGit, p, &other, &[]) {
+            Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("f.txt"), "{stderr}"),
+            r => panic!("expected failure, got {r:?}"),
+        }
+        assert_eq!(git(p, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "main");
+    }
+}

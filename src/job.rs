@@ -1,7 +1,9 @@
 //! Runs git work on background threads and hands results back to the UI thread.
 
 use crate::git::log::{load_page, Page};
+use crate::git::refs::{checkout, list_branches, Branch};
 use crate::git::{CliGit, Git, GitError};
+use crate::repos;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -9,15 +11,46 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 pub enum Job {
     /// `reset` replaces the list; otherwise the page is appended.
     LoadLog { repo: PathBuf, offset: usize, page_size: usize, reset: bool },
+    LoadBranches { repo: PathBuf },
+    /// `locals` are the local branch names known when the picker was opened.
+    Checkout { repo: PathBuf, branch: Branch, locals: Vec<String> },
+    ScanRepos { roots: Vec<PathBuf>, extra: Vec<PathBuf>, depth: usize },
     CheckGit,
+}
+
+/// Which job a result belongs to; needed to interpret errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Log,
+    Branches,
+    Checkout,
+    Scan,
+    Git,
+}
+
+impl Job {
+    fn kind(&self) -> JobKind {
+        match self {
+            Job::LoadLog { .. } => JobKind::Log,
+            Job::LoadBranches { .. } => JobKind::Branches,
+            Job::Checkout { .. } => JobKind::Checkout,
+            Job::ScanRepos { .. } => JobKind::Scan,
+            Job::CheckGit => JobKind::Git,
+        }
+    }
 }
 
 pub enum JobOutput {
     Log { page: Page, reset: bool },
+    Branches(Vec<Branch>),
+    /// Name of the local branch now checked out.
+    Switched(String),
+    Repos(Vec<PathBuf>),
     GitVersion(String),
 }
 
 pub struct JobResult {
+    pub kind: JobKind,
     /// Repo-bound results carry the generation they were started in; those that differ from the
     /// current one belong to a previous repo and are dropped. None for repo-independent jobs.
     pub generation: Option<u64>,
@@ -39,9 +72,10 @@ impl JobRunner {
     pub fn spawn(&self, generation: Option<u64>, job: Job) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
+        let kind = job.kind();
         std::thread::spawn(move || {
             let output = run(&CliGit, job);
-            let _ = tx.send(JobResult { generation, output });
+            let _ = tx.send(JobResult { kind, generation, output });
             ctx.request_repaint();
         });
     }
@@ -56,6 +90,9 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
         Job::LoadLog { repo, offset, page_size, reset } => {
             load_page(git, &repo, offset, page_size).map(|page| JobOutput::Log { page, reset })
         }
+        Job::LoadBranches { repo } => list_branches(git, &repo).map(JobOutput::Branches),
+        Job::Checkout { repo, branch, locals } => checkout(git, &repo, &branch, &locals).map(JobOutput::Switched),
+        Job::ScanRepos { roots, extra, depth } => Ok(JobOutput::Repos(repos::discover(&roots, &extra, depth))),
         Job::CheckGit => {
             let out = git.run(std::path::Path::new("."), &["--version"])?;
             Ok(JobOutput::GitVersion(String::from_utf8_lossy(&out).trim().to_string()))
