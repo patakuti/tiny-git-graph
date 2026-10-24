@@ -1,16 +1,40 @@
+use crate::config::{self, Config, Dirs};
 use crate::git::parse::Commit;
+use crate::git::refs::{Branch, BranchKind};
 use crate::graph::{GraphRow, Layout};
-use crate::job::{Job, JobOutput, JobRunner};
+use crate::job::{Job, JobKind, JobOutput, JobRunner};
+use crate::repos::{self, Cache};
+use crate::state::State;
 use crate::ui::graph_view::GraphView;
+use crate::ui::picker::{Picker, PickerEvent, PickerItem};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const PAGE_SIZE: usize = 500;
 /// Start loading the next page when the viewport is this close to the end.
 const PREFETCH_ROWS: usize = 100;
 
+/// What the open picker is choosing from; indices of `Picker` events refer into these.
+enum PickerKind {
+    Repo(Vec<PathBuf>),
+    Branch(Vec<Branch>),
+}
+
+struct ActivePicker {
+    kind: PickerKind,
+    picker: Picker,
+}
+
 pub struct App {
+    ctx: egui::Context,
     runner: JobRunner,
+    config: Config,
+    dirs: Option<Dirs>,
+    state: State,
+    home: Option<PathBuf>,
+    /// Repositories found by scanning (unordered).
+    repo_list: Vec<PathBuf>,
+    scanning: bool,
     repo: Option<PathBuf>,
     generation: u64,
     commits: Vec<Commit>,
@@ -21,18 +45,44 @@ pub struct App {
     reselect: Option<String>,
     has_more: bool,
     loading: bool,
+    /// A repository-changing operation in progress (only one at a time).
+    op: Option<String>,
+    picker: Option<ActivePicker>,
     error: Option<String>,
     status: String,
     started: std::time::Instant,
     first_frame_logged: bool,
 }
 
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, repo: Option<PathBuf>, started: std::time::Instant) -> Self {
-        let font = crate::fonts::install_japanese_font(&cc.egui_ctx);
+    pub fn new(
+        ctx: egui::Context,
+        dirs: Option<Dirs>,
+        arg_repo: Option<PathBuf>,
+        started: std::time::Instant,
+        font_missing: bool,
+    ) -> Self {
+        let (config, config_error) = match &dirs {
+            Some(d) => config::load(&d.config),
+            None => (Config::default(), None),
+        };
+        let state = dirs.as_ref().map(|d| State::load(&d.state)).unwrap_or_default();
+        let cached = dirs.as_ref().and_then(|d| Cache::load(&d.cache));
+
         let mut app = Self {
-            runner: JobRunner::new(cc.egui_ctx.clone()),
-            repo,
+            runner: JobRunner::new(ctx.clone()),
+            ctx,
+            config,
+            dirs,
+            state,
+            home: config::home_dir(),
+            repo_list: cached.clone().unwrap_or_default(),
+            scanning: false,
+            repo: None,
             generation: 0,
             commits: Vec::new(),
             rows: Vec::new(),
@@ -41,17 +91,79 @@ impl App {
             reselect: None,
             has_more: false,
             loading: false,
+            op: None,
+            picker: None,
             error: None,
             status: String::new(),
             started,
             first_frame_logged: false,
         };
-        if font.is_none() {
+        if font_missing {
             app.status = "No Japanese font found; CJK text may not display.".into();
         }
+        if let Some(e) = config_error {
+            app.error = Some(format!("Invalid config, using defaults: {e}"));
+        }
         app.runner.spawn(None, Job::CheckGit);
-        app.reload();
+        if cached.is_none() {
+            app.start_scan();
+        }
+
+        let initial = match &arg_repo {
+            Some(p) => repos::find_root(p),
+            None => app.state.last_repo.as_deref().and_then(|p| repos::find_root(Path::new(p))),
+        };
+        match (initial, &arg_repo) {
+            (Some(r), _) => app.open_repo(r),
+            (None, Some(p)) => {
+                app.error = Some(format!("Not a git repository: {}", p.display()));
+                app.open_repo_picker();
+            }
+            (None, None) => app.open_repo_picker(),
+        }
         app
+    }
+
+    fn start_scan(&mut self) {
+        let roots = self.config.roots.iter().map(|r| config::expand_tilde(r)).collect();
+        let extra = self.config.repos.iter().map(|r| config::expand_tilde(r)).collect();
+        self.scanning = true;
+        self.runner.spawn(None, Job::ScanRepos { roots, extra, depth: self.config.scan_depth });
+    }
+
+    fn short_path(&self, p: &Path) -> String {
+        match self.home.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => p.display().to_string(),
+        }
+    }
+
+    /// Switches to `path`, discarding everything shown for the previous repository.
+    fn open_repo(&mut self, path: PathBuf) {
+        self.generation += 1;
+        self.commits.clear();
+        self.rows.clear();
+        self.layout = Layout::new();
+        self.view = GraphView::default();
+        self.reselect = None;
+        self.has_more = false;
+        self.error = None;
+        self.op = None;
+        self.state.touch(&path, now_secs());
+        self.save_state();
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("tgg - {name}")));
+        self.repo = Some(path);
+        self.request_page(0, true);
+    }
+
+    fn save_state(&mut self) {
+        if let Some(d) = &self.dirs {
+            if let Err(e) = self.state.save(&d.state) {
+                self.status = format!("Could not save state: {e}");
+            }
+        }
     }
 
     /// Reloads from the first commit, keeping the old list on screen until the new one arrives.
@@ -67,6 +179,51 @@ impl App {
         let Some(repo) = self.repo.clone() else { return };
         self.loading = true;
         self.runner.spawn(Some(self.generation), Job::LoadLog { repo, offset, page_size: PAGE_SIZE, reset });
+    }
+
+    fn repo_picker_items(&self, ordered: &[PathBuf]) -> Vec<PickerItem> {
+        ordered
+            .iter()
+            .map(|p| PickerItem { text: self.short_path(p), badge: None, marked: self.repo.as_deref() == Some(p.as_path()) })
+            .collect()
+    }
+
+    fn repo_picker_note(&self) -> Option<String> {
+        if self.scanning {
+            Some("Scanning for repositories...".into())
+        } else {
+            Some("No repositories found. Set `roots` in config.toml.".into())
+        }
+    }
+
+    fn open_repo_picker(&mut self) {
+        let ordered = repos::order(&self.repo_list, &self.state.recent);
+        let mut picker = Picker::new("Open repository", self.repo_picker_items(&ordered), true);
+        picker.set_note(self.repo_picker_note());
+        self.picker = Some(ActivePicker { kind: PickerKind::Repo(ordered), picker });
+    }
+
+    fn open_branch_picker(&mut self) {
+        let Some(repo) = self.repo.clone() else { return };
+        let mut picker = Picker::new("Switch branch", Vec::new(), false);
+        picker.set_note(Some("Loading branches...".into()));
+        self.picker = Some(ActivePicker { kind: PickerKind::Branch(Vec::new()), picker });
+        self.runner.spawn(Some(self.generation), Job::LoadBranches { repo });
+    }
+
+    fn checkout(&mut self, branch: Branch, locals: Vec<String>) {
+        let Some(repo) = self.repo.clone() else { return };
+        if let Some(op) = &self.op {
+            self.status = format!("Busy: {op} in progress");
+            return;
+        }
+        if branch.kind == BranchKind::Local && branch.is_head {
+            self.status = format!("Already on {}", branch.name);
+            return;
+        }
+        self.status = format!("Switching to {}...", branch.name);
+        self.op = Some("checkout".into());
+        self.runner.spawn(Some(self.generation), Job::Checkout { repo, branch, locals });
     }
 
     fn add_commits(&mut self, new: Vec<Commit>, reset: bool) {
@@ -101,9 +258,104 @@ impl App {
                     self.add_commits(page.commits, reset);
                 }
                 Ok(JobOutput::GitVersion(v)) => self.status = v,
-                Err(e) => {
-                    self.loading = false;
-                    self.error = Some(e.to_string());
+                Ok(JobOutput::Repos(found)) => {
+                    self.scanning = false;
+                    if let Some(d) = &self.dirs {
+                        if let Err(e) = Cache::save(&d.cache, &found) {
+                            self.status = format!("Could not save repository cache: {e}");
+                        }
+                    }
+                    self.repo_list = found;
+                    self.refresh_repo_picker();
+                }
+                Ok(JobOutput::Branches(branches)) => {
+                    if let Some(ActivePicker { kind: kind @ PickerKind::Branch(_), picker }) = &mut self.picker {
+                        let items = branches
+                            .iter()
+                            .map(|b| PickerItem {
+                                text: b.name.clone(),
+                                badge: Some(if b.kind == BranchKind::Local { "local" } else { "remote" }),
+                                marked: b.is_head,
+                            })
+                            .collect();
+                        picker.set_items(items);
+                        picker.set_note(Some("No branches".into()));
+                        *kind = PickerKind::Branch(branches);
+                    }
+                }
+                Ok(JobOutput::Switched(name)) => {
+                    self.op = None;
+                    self.status = format!("Switched to {name}");
+                    self.reload();
+                }
+                Err(e) => match res.kind {
+                    JobKind::Checkout => {
+                        self.op = None;
+                        self.status = "Checkout failed".into();
+                        self.reload();
+                        self.error = Some(e.to_string());
+                    }
+                    JobKind::Scan => self.scanning = false,
+                    JobKind::Branches => {
+                        if let Some(p) = &mut self.picker {
+                            p.picker.set_note(Some(format!("Could not list branches: {e}")));
+                        }
+                    }
+                    JobKind::Log | JobKind::Git => {
+                        self.loading = false;
+                        self.error = Some(e.to_string());
+                    }
+                },
+            }
+        }
+    }
+
+    /// Re-fills an open repository picker after the repository list changed.
+    fn refresh_repo_picker(&mut self) {
+        let ordered = repos::order(&self.repo_list, &self.state.recent);
+        let items = self.repo_picker_items(&ordered);
+        let note = self.repo_picker_note();
+        if let Some(ActivePicker { kind: kind @ PickerKind::Repo(_), picker }) = &mut self.picker {
+            picker.set_items(items);
+            picker.set_note(note);
+            *kind = PickerKind::Repo(ordered);
+        }
+    }
+
+    fn handle_picker(&mut self) {
+        let Some(active) = &mut self.picker else { return };
+        let event = active.picker.show(&self.ctx);
+        match event {
+            PickerEvent::None => {}
+            PickerEvent::Cancel => self.picker = None,
+            PickerEvent::Rescan => {
+                if !self.scanning {
+                    self.start_scan();
+                }
+                self.refresh_repo_picker();
+            }
+            PickerEvent::Chosen(i) => {
+                let Some(active) = self.picker.take() else { return };
+                match active.kind {
+                    PickerKind::Repo(paths) => {
+                        if let Some(p) = paths.get(i).cloned() {
+                            if repos::find_root(&p).is_some() {
+                                self.open_repo(p);
+                            } else {
+                                self.error = Some(format!("Not a git repository: {}", p.display()));
+                            }
+                        }
+                    }
+                    PickerKind::Branch(branches) => {
+                        if let Some(b) = branches.get(i).cloned() {
+                            let locals = branches
+                                .iter()
+                                .filter(|b| b.kind == BranchKind::Local)
+                                .map(|b| b.name.clone())
+                                .collect();
+                            self.checkout(b, locals);
+                        }
+                    }
                 }
             }
         }
@@ -112,6 +364,13 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update(ui);
+    }
+}
+
+impl App {
+    /// One UI pass. Separate from `eframe::App::ui` so tests can drive it without an eframe window.
+    pub fn update(&mut self, ui: &mut egui::Ui) {
         if !self.first_frame_logged {
             self.first_frame_logged = true;
             if std::env::var_os("TGG_TIMING").is_some() {
@@ -120,21 +379,50 @@ impl eframe::App for App {
         }
         self.poll_jobs();
 
-        if let Some(hash) = self.view.handle_keys(ui.ctx(), &self.commits) {
-            self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
-            ui.ctx().copy_text(hash);
+        if self.picker.is_some() {
+            self.handle_picker();
+        } else {
+            let (repo_picker, branch_picker, reload, esc) = ui.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::P),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::B),
+                    i.modifiers.is_none() && i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if repo_picker {
+                self.open_repo_picker();
+            } else if branch_picker {
+                self.open_branch_picker();
+            } else if reload {
+                self.reload();
+            } else if esc {
+                self.error = None;
+            }
+            if let Some(hash) = self.view.handle_keys(ui.ctx(), &self.commits) {
+                self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
+                ui.ctx().copy_text(hash);
+            }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::R)) {
-            self.reload();
+        // Ctrl+P / Ctrl+B also work while the other picker is open.
+        if self.picker.is_some() {
+            let (repo_picker, branch_picker) = ui.input(|i| {
+                (i.modifiers.ctrl && i.key_pressed(egui::Key::P), i.modifiers.ctrl && i.key_pressed(egui::Key::B))
+            });
+            if repo_picker {
+                self.open_repo_picker();
+            } else if branch_picker {
+                self.open_branch_picker();
+            }
         }
 
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 match &self.repo {
-                    Some(r) => ui.label(r.display().to_string()),
-                    None => ui.label("No repository (pass a path as an argument)"),
+                    Some(r) => ui.label(self.short_path(r)),
+                    None => ui.label("No repository (Ctrl+P to open one)"),
                 };
-                if self.loading {
+                if self.loading || self.op.is_some() {
                     ui.spinner();
                 }
                 ui.label(format!("{} commits", self.commits.len()));
@@ -144,7 +432,10 @@ impl eframe::App for App {
 
         if let Some(err) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
-                ui.colored_label(ui.visuals().error_fg_color, err);
+                ui.horizontal(|ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    ui.weak("(Esc to dismiss)");
+                });
             });
         }
 
@@ -155,5 +446,212 @@ impl eframe::App for App {
                 self.request_page(total, false);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::testutil::{commit, git};
+    use crate::config::Dirs;
+    use egui::{Event, Key, Modifiers};
+    use std::time::{Duration, Instant};
+
+    /// Temporary repositories and a private TGG_HOME-style settings folder.
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        dirs: Dirs,
+        work: PathBuf,
+        other: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        git(&proj, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        git(&proj, &["clone", "-q", "remote.git", "work"]);
+        let work = proj.join("work");
+        commit(&work, "base");
+        git(&work, &["push", "-q", "origin", "main"]);
+        git(&work, &["switch", "-q", "-c", "feat/x"]);
+        std::fs::write(work.join("f.txt"), "one\n").unwrap();
+        git(&work, &["add", "f.txt"]);
+        git(&work, &["commit", "-q", "-m", "feat: add f.txt"]);
+        git(&work, &["push", "-q", "origin", "feat/x"]);
+        git(&work, &["switch", "-q", "main"]);
+        git(&work, &["branch", "-q", "-D", "feat/x"]);
+        git(&work, &["fetch", "-q", "--all"]);
+        let other = proj.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["init", "-q", "-b", "main"]);
+        commit(&other, "日本語の件名");
+
+        let dirs = Dirs::under(&root.join("tgg-home"));
+        std::fs::create_dir_all(root.join("tgg-home")).unwrap();
+        std::fs::write(&dirs.config, format!("roots = [{:?}]\nscan_depth = 2\n", proj.to_string_lossy())).unwrap();
+        Fixture { _tmp: tmp, dirs, work, other }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        app: App,
+    }
+
+    impl Harness {
+        fn new(dirs: &Dirs, arg: Option<PathBuf>) -> Self {
+            let ctx = egui::Context::default();
+            let app = App::new(ctx.clone(), Some(dirs.clone()), arg, Instant::now(), false);
+            let mut h = Self { ctx, app };
+            h.frame(vec![]);
+            h
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut out = self.ctx.run_ui(input, |ui| app.update(ui));
+            // Nothing paints in tests; egui panics if pending texture uploads are dropped unhandled.
+            out.textures_delta.clear();
+        }
+
+        /// Runs frames until `cond` holds (background jobs finish between frames).
+        fn settle(&mut self, what: &str, cond: impl Fn(&App) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond(&self.app) {
+                assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+                self.frame(vec![]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn press(&mut self, key: Key, modifiers: Modifiers) {
+            let ev = |pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+            // Held modifiers reach egui as their own event (winit sends it before the key).
+            self.frame(vec![Event::ModifiersChanged(modifiers), ev(true), ev(false)]);
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.frame(vec![Event::Text(text.to_string())]);
+            self.frame(vec![]);
+        }
+    }
+
+    fn head_branch(repo: &Path) -> String {
+        git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string()
+    }
+
+    fn picker_branches(app: &App) -> usize {
+        match &app.picker {
+            Some(ActivePicker { kind: PickerKind::Branch(b), .. }) => b.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn first_run_scans_and_lists_repositories_in_a_picker() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, None);
+        assert!(h.app.picker.is_some(), "the repository picker opens when there is nothing to restore");
+        h.settle("scan result", |a| a.repo_list.len() == 2);
+        assert!(!h.app.scanning);
+        assert!(f.dirs.cache.exists(), "scan result is cached");
+        h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+    }
+
+    #[test]
+    fn choosing_a_repository_opens_it_and_is_remembered() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, None);
+        h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+        h.type_text("work");
+        h.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.app.repo.as_deref(), Some(f.work.as_path()));
+        assert!(h.app.picker.is_none());
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        assert!(h.app.commits.iter().any(|c| c.subject == "base"));
+        assert_eq!(State::load(&f.dirs.state).last_repo.as_deref(), Some(f.work.to_str().unwrap()));
+
+        // Restarting restores the repository and reads the cache instead of scanning again.
+        let h2 = Harness::new(&f.dirs, None);
+        assert_eq!(h2.app.repo.as_deref(), Some(f.work.as_path()));
+        assert!(h2.app.picker.is_none());
+        assert!(!h2.app.scanning);
+    }
+
+    #[test]
+    fn argument_wins_over_last_repository_and_bad_argument_reports_error() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.other.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        assert_eq!(h.app.repo.as_deref(), Some(f.other.as_path()));
+        assert_eq!(h.app.commits[0].subject, "日本語の件名");
+
+        let bad = f.dirs.config.parent().unwrap().to_path_buf();
+        let h2 = Harness::new(&f.dirs, Some(bad));
+        assert!(h2.app.error.as_deref().is_some_and(|e| e.contains("Not a git repository")));
+        assert!(h2.app.picker.is_some());
+    }
+
+    #[test]
+    fn switching_repositories_drops_results_of_the_previous_one() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.app.open_repo(f.other.clone()); // before work's history has been applied
+        h.settle("history loaded", |a| !a.commits.is_empty() && !a.loading);
+        assert_eq!(h.app.repo.as_deref(), Some(f.other.as_path()));
+        assert_eq!(h.app.commits.len(), 1);
+        assert_eq!(h.app.commits[0].subject, "日本語の件名");
+    }
+
+    #[test]
+    fn checkout_failure_shows_git_message_then_success_tracks_the_remote_branch() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        // An untracked file that the target branch would overwrite makes git refuse.
+        std::fs::write(f.work.join("f.txt"), "local edit\n").unwrap();
+
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.type_text("origin/feat");
+        h.press(Key::Enter, Modifiers::NONE);
+        h.settle("checkout finished", |a| a.op.is_none() && a.error.is_some());
+        let err = h.app.error.clone().unwrap();
+        assert!(err.contains("f.txt"), "{err}");
+        assert_eq!(head_branch(&f.work), "main");
+
+        // Esc dismisses the error panel.
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.error.is_none());
+
+        std::fs::remove_file(f.work.join("f.txt")).unwrap();
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.type_text("origin/feat");
+        h.press(Key::Enter, Modifiers::NONE);
+        h.settle("switched", |a| a.op.is_none() && a.status.starts_with("Switched to"));
+        assert_eq!(head_branch(&f.work), "feat/x");
+        assert!(h.app.error.is_none());
+        h.settle("history reloaded", |a| a.commits.iter().any(|c| c.subject == "feat: add f.txt" && c.is_head()));
+        assert_eq!(git(&f.work, &["rev-parse", "--abbrev-ref", "feat/x@{upstream}"]).trim(), "origin/feat/x");
+    }
+
+    #[test]
+    fn escape_closes_a_picker_without_side_effects() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::P, Modifiers::CTRL);
+        assert!(h.app.picker.is_some());
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.picker.is_none());
+        assert_eq!(h.app.repo.as_deref(), Some(f.work.as_path()));
     }
 }

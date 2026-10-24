@@ -2,6 +2,7 @@
 
 pub mod log;
 pub mod parse;
+pub mod refs;
 
 use std::io;
 use std::path::Path;
@@ -20,6 +21,10 @@ impl std::fmt::Display for GitError {
         match self {
             GitError::NotFound => write!(f, "git was not found. Add git to PATH."),
             GitError::Spawn(e) => write!(f, "failed to run git: {e}"),
+            GitError::Failed { code, stderr } if stderr.trim().is_empty() => match code {
+                Some(c) => write!(f, "git exited with code {c}"),
+                None => write!(f, "git was terminated by a signal"),
+            },
             GitError::Failed { stderr, .. } => write!(f, "{}", stderr.trim_end()),
         }
     }
@@ -101,6 +106,14 @@ mod tests {
         let d = init_repo();
         let out = CliGit.run(d.path(), &["rev-parse", "--is-inside-work-tree"]).unwrap();
         assert_eq!(String::from_utf8_lossy(&out).trim(), "true");
+    }
+
+    #[test]
+    fn failure_without_stderr_still_has_a_message() {
+        let e = GitError::Failed { code: Some(1), stderr: "\n".into() };
+        assert_eq!(e.to_string(), "git exited with code 1");
+        let e = GitError::Failed { code: Some(128), stderr: "fatal: nope\n".into() };
+        assert_eq!(e.to_string(), "fatal: nope");
     }
 
     #[test]

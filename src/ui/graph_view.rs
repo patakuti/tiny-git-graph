@@ -100,6 +100,10 @@ impl GraphView {
         let (mut delta, mut copy) = (0isize, false);
         let mut target = None;
         ctx.input(|i| {
+            // Shortcuts with modifiers (Ctrl+P, ...) belong to the app, not to list navigation.
+            if !i.modifiers.is_none() {
+                return;
+            }
             if i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::J) {
                 delta += 1;
             }

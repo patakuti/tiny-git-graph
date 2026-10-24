@@ -2,26 +2,26 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod config;
 mod fonts;
 mod git;
+mod fuzzy;
 mod graph;
 mod job;
+mod repos;
+mod state;
 mod ui;
-
-use std::path::{Path, PathBuf};
-
-/// Returns the repository root for `path`: the nearest ancestor containing `.git`.
-fn find_repo_root(path: &Path) -> Option<PathBuf> {
-    let path = path.canonicalize().ok()?;
-    path.ancestors().find(|p| p.join(".git").exists()).map(Path::to_path_buf)
-}
 
 fn main() -> eframe::Result {
     let started = std::time::Instant::now();
-    let repo = std::env::args_os().nth(1).and_then(|a| find_repo_root(Path::new(&a)));
+    let repo = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     eframe::run_native(
         "tgg",
         eframe::NativeOptions::default(),
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, repo, started)))),
+        Box::new(move |cc| {
+            let font_missing = fonts::install_japanese_font(&cc.egui_ctx).is_none();
+            let app = app::App::new(cc.egui_ctx.clone(), config::Dirs::detect(), repo, started, font_missing);
+            Ok(Box::new(app))
+        }),
     )
 }

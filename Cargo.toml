@@ -9,7 +9,11 @@ name = "tgg"
 path = "src/main.rs"
 
 [dependencies]
+directories = "6.0.0"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+nucleo-matcher = "0.3.1"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.1.8"
 
 [dev-dependencies]
 tempfile = "3"
