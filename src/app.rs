@@ -8,6 +8,8 @@ use crate::state::State;
 use crate::ui::graph_view::GraphView;
 use crate::ui::help;
 use crate::ui::picker::{Picker, PickerEvent, PickerItem};
+#[cfg(test)]
+use crate::ui::picker::PickerFocus;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -205,7 +207,12 @@ impl App {
     fn repo_picker_items(&self, ordered: &[PathBuf]) -> Vec<PickerItem> {
         ordered
             .iter()
-            .map(|p| PickerItem { text: self.short_path(p), badge: None, marked: self.repo.as_deref() == Some(p.as_path()) })
+            .map(|p| PickerItem {
+                text: self.short_path(p),
+                badge: None,
+                marked: self.repo.as_deref() == Some(p.as_path()),
+                priority: false,
+            })
             .collect()
     }
 
@@ -229,7 +236,8 @@ impl App {
         let mut picker = Picker::new("Switch branch", Vec::new(), false);
         picker.set_note(Some("Loading branches...".into()));
         self.picker = Some(ActivePicker { kind: PickerKind::Branch(Vec::new()), picker });
-        self.runner.spawn(Some(self.generation), Job::LoadBranches { repo });
+        let commit = self.commits.get(self.view.selected()).map(|c| c.id.clone());
+        self.runner.spawn(Some(self.generation), Job::LoadBranches { repo, commit });
     }
 
     /// Starts fetch or pull on the current repository. Only one repository-changing operation runs at a time.
@@ -322,8 +330,10 @@ impl App {
                                 text: b.name.clone(),
                                 badge: Some(if b.kind == BranchKind::Local { "local" } else { "remote" }),
                                 marked: b.is_head,
+                                priority: b.contains,
                             })
                             .collect();
+                        picker.set_legend(branches.iter().any(|b| b.contains).then(|| "\u{2022} contains the selected commit".to_string()));
                         picker.set_items(items);
                         picker.set_note(Some("No branches".into()));
                         *kind = PickerKind::Branch(branches);
@@ -619,6 +629,19 @@ mod tests {
             self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
         }
 
+        /// `/` as a real keyboard delivers it: the key and the text it produces.
+        fn press_slash(&mut self) {
+            let ev = |pressed| Event::Key {
+                key: Key::Slash,
+                physical_key: Some(Key::Slash),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![ev(true), Event::Text("/".to_string()), ev(false)]);
+            self.frame(vec![]);
+        }
+
         fn type_text(&mut self, text: &str) {
             self.frame(vec![Event::Text(text.to_string())]);
             self.frame(vec![]);
@@ -652,6 +675,7 @@ mod tests {
         let f = fixture();
         let mut h = Harness::new(&f.dirs, None);
         h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+        h.press_slash();
         h.type_text("work");
         h.press(Key::Enter, Modifiers::NONE);
         assert_eq!(h.app.repo.as_deref(), Some(f.work.as_path()));
@@ -702,6 +726,7 @@ mod tests {
 
         h.press(Key::B, Modifiers::CTRL);
         h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.press_slash();
         h.type_text("origin/feat");
         h.press(Key::Enter, Modifiers::NONE);
         h.settle("checkout finished", |a| a.op.is_none() && a.error.is_some());
@@ -716,6 +741,7 @@ mod tests {
         std::fs::remove_file(f.work.join("f.txt")).unwrap();
         h.press(Key::B, Modifiers::CTRL);
         h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.press_slash();
         h.type_text("origin/feat");
         h.press(Key::Enter, Modifiers::NONE);
         h.settle("switched", |a| a.op.is_none() && a.status.starts_with("Switched to"));
@@ -886,5 +912,84 @@ mod tests {
         h.settle("history loaded", |a| !a.commits.is_empty());
         assert_eq!(h.app.config.page_size, 100);
         assert_eq!(h.app.view.max_graph_lanes(), 4);
+    }
+
+    fn picker_of(app: &App) -> &Picker {
+        &app.picker.as_ref().expect("a picker is open").picker
+    }
+
+    #[test]
+    fn picker_cursor_starts_in_the_list_and_text_does_not_filter_there() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, None);
+        h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+        assert_eq!(picker_of(&h.app).focus(), PickerFocus::List);
+        h.type_text("work");
+        assert_eq!(picker_of(&h.app).query(), "", "typing in the list must not reach the search box");
+        assert_eq!(picker_of(&h.app).visible_texts().len(), 2);
+    }
+
+    #[test]
+    fn slash_goes_to_search_without_typing_a_slash_then_tab_returns_to_the_list() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, None);
+        h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+        h.press_slash();
+        assert_eq!(picker_of(&h.app).focus(), PickerFocus::Search);
+        assert_eq!(picker_of(&h.app).query(), "", "the / that opened the search must not be typed into it");
+        h.type_text("wor");
+        assert_eq!(picker_of(&h.app).query(), "wor");
+        // (fuzzy matching also lets "wor" match the other repository's longer path; the best match is first)
+        assert!(picker_of(&h.app).visible_texts()[0].ends_with("work"), "{:?}", picker_of(&h.app).visible_texts());
+        // j / k are plain text in the search box
+        h.type_text("k");
+        assert_eq!(picker_of(&h.app).query(), "work");
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(picker_of(&h.app).focus(), PickerFocus::List);
+        // back in the list the query stays, and typing no longer changes it
+        h.type_text("zzz");
+        assert_eq!(picker_of(&h.app).query(), "work");
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(picker_of(&h.app).focus(), PickerFocus::Search);
+        // Esc closes the picker from the search box too
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.picker.is_none());
+    }
+
+    #[test]
+    fn j_and_k_move_the_cursor_in_the_list_and_enter_opens_that_row() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, None);
+        h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+        let rows = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        h.press(Key::J, Modifiers::NONE);
+        h.press(Key::Enter, Modifiers::NONE);
+        let opened = h.app.repo.clone().expect("a repository was opened");
+        assert!(rows[1].ends_with(opened.file_name().unwrap().to_str().unwrap()), "{rows:?} -> {opened:?}");
+    }
+
+    #[test]
+    fn branch_picker_lists_branches_containing_the_selected_commit_first() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.iter().any(|c| c.subject == "base"));
+        // Select the commit only origin/feat/x has.
+        let i = h.app.commits.iter().position(|c| c.subject == "feat: add f.txt").expect("feat commit in the graph");
+        let total = h.app.commits.len();
+        h.app.view.select(i, total);
+
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        let texts = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(texts[0], "origin/feat/x", "{texts:?}");
+
+        // With the base commit selected every branch contains it, so the normal order (local first) holds.
+        h.press(Key::Escape, Modifiers::NONE);
+        let base = h.app.commits.iter().position(|c| c.subject == "base").unwrap();
+        h.app.view.select(base, total);
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        let texts = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(texts[0], "main", "{texts:?}");
     }
 }

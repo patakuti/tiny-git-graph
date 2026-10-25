@@ -12,7 +12,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 pub enum Job {
     /// `reset` replaces the list; otherwise the page is appended.
     LoadLog { repo: PathBuf, offset: usize, page_size: usize, reset: bool },
-    LoadBranches { repo: PathBuf },
+    /// `commit`: flag branches that contain it.
+    LoadBranches { repo: PathBuf, commit: Option<String> },
     /// `locals` are the local branch names known when the picker was opened.
     Checkout { repo: PathBuf, branch: Branch, locals: Vec<String> },
     Fetch { repo: PathBuf },
@@ -101,7 +102,7 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
         Job::LoadLog { repo, offset, page_size, reset } => {
             load_page(git, &repo, offset, page_size).map(|page| JobOutput::Log { page, reset })
         }
-        Job::LoadBranches { repo } => list_branches(git, &repo).map(JobOutput::Branches),
+        Job::LoadBranches { repo, commit } => list_branches(git, &repo, commit.as_deref()).map(JobOutput::Branches),
         Job::Checkout { repo, branch, locals } => checkout(git, &repo, &branch, &locals).map(JobOutput::Switched),
         Job::Fetch { repo } => ops::fetch(git, &repo).map(JobOutput::OpDone),
         Job::Pull { repo } => ops::pull(git, &repo).map(|o| match o {
