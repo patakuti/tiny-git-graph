@@ -14,7 +14,9 @@ pub const KEYS: &[(&str, &str)] = &[
     ("y", "Copy the selected commit hash"),
     ("?", "Show / hide this list"),
     ("Esc", "Close a panel or dismiss an error"),
-    ("In a picker: Up / Down, Enter, Esc", "Move, choose, close"),
+    ("In a picker: j / k", "Move the cursor (cursor starts in the list)"),
+    ("In a picker: / or Tab", "Go to the search box (Tab again: back to the list)"),
+    ("In a picker: Enter / Esc", "Choose / close"),
     ("In the repository picker: Ctrl+R", "Rescan repositories"),
 ];
 

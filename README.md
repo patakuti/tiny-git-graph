@@ -30,7 +30,10 @@ cargo build --release
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
 - `?` (or `F1`) shows the key list.
 - `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches).
-  Type to filter, `Up` / `Down` to move, `Enter` to choose, `Esc` to close. `Ctrl+R` in the repository picker rescans.
+  The cursor starts in the list: `j` / `k` (or `Up` / `Down`) move, `/` or `Tab` go to the search box.
+  In the search box type to filter, `Tab` goes back to the list. `Enter` chooses and `Esc` closes from either place.
+  `Ctrl+R` in the repository picker rescans. In the branch picker, branches that contain the commit selected in the
+  graph are listed first, marked with a bullet.
 - Choosing a remote branch without a local counterpart creates a tracking branch. If git refuses the switch
   (e.g. conflicting local changes), its message is shown; `Esc` dismisses it. tgg never stashes.
 - The window must have focus to receive keys.

@@ -15,6 +15,8 @@ pub struct Branch {
     /// `main` for local branches, `origin/main` for remote ones.
     pub name: String,
     pub is_head: bool,
+    /// Contains the commit given to `list_branches` (always false when none was given).
+    pub contains: bool,
 }
 
 /// Parses `%(refname)%1f%(HEAD)` lines, skipping `<remote>/HEAD`.
@@ -24,18 +26,34 @@ pub fn parse_branches(text: &str) -> Vec<Branch> {
             let (refname, head) = line.split_once('\x1f')?;
             let is_head = head.trim() == "*";
             if let Some(n) = refname.strip_prefix("refs/heads/") {
-                Some(Branch { kind: BranchKind::Local, name: n.to_string(), is_head })
+                Some(Branch { kind: BranchKind::Local, name: n.to_string(), is_head, contains: false })
             } else {
                 let n = refname.strip_prefix("refs/remotes/")?;
-                (!n.ends_with("/HEAD")).then(|| Branch { kind: BranchKind::Remote, name: n.to_string(), is_head: false })
+                (!n.ends_with("/HEAD")).then(|| Branch { kind: BranchKind::Remote, name: n.to_string(), is_head: false, contains: false })
             }
         })
         .collect()
 }
 
-pub fn list_branches(git: &dyn Git, repo: &Path) -> Result<Vec<Branch>, GitError> {
+/// Lists local and remote branches. With `contains`, each branch is flagged if the commit is reachable
+/// from it (like `git branch -a --contains`). If that second query fails, nothing is flagged.
+pub fn list_branches(git: &dyn Git, repo: &Path, contains: Option<&str>) -> Result<Vec<Branch>, GitError> {
     let out = git.run(repo, &["for-each-ref", "--format=%(refname)%1f%(HEAD)", "refs/heads", "refs/remotes"])?;
-    Ok(parse_branches(&String::from_utf8_lossy(&out)))
+    let mut branches = parse_branches(&String::from_utf8_lossy(&out));
+    if let Some(commit) = contains {
+        let found = git.run(repo, &["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/heads", "refs/remotes"]);
+        if let Ok(found) = found {
+            let found = String::from_utf8_lossy(&found);
+            let names: std::collections::HashSet<&str> = found
+                .lines()
+                .filter_map(|l| l.strip_prefix("refs/heads/").or_else(|| l.strip_prefix("refs/remotes/")))
+                .collect();
+            for b in &mut branches {
+                b.contains = names.contains(b.name.as_str());
+            }
+        }
+    }
+    Ok(branches)
 }
 
 /// Local branch name for a remote branch `origin/feat/x` -> `feat/x` (up to the first `/`).
@@ -77,7 +95,36 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert!(b[0].is_head && b[0].kind == BranchKind::Local);
         assert_eq!(b[1].name, "feat/x");
-        assert_eq!(b[2], Branch { kind: BranchKind::Remote, name: "origin/main".into(), is_head: false });
+        assert_eq!(b[2], Branch { kind: BranchKind::Remote, name: "origin/main".into(), is_head: false, contains: false });
+    }
+
+    #[test]
+    fn contains_flags_exactly_the_branches_that_have_the_commit() {
+        // main: base -> m1;  side (local) and origin/feat/x branch off base;  only side has s1.
+        let (_d, _r, work) = setup();
+        let base = git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        commit(&work, "m1");
+        git(&work, &["switch", "-q", "-c", "side", &base]);
+        commit(&work, "s1");
+        let s1 = git(&work, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&work, &["switch", "-q", "main"]);
+
+        let flagged = |commit: Option<&str>| -> Vec<String> {
+            let mut v: Vec<String> = list_branches(&CliGit, &work, commit)
+                .unwrap()
+                .into_iter()
+                .filter(|b| b.contains)
+                .map(|b| b.name)
+                .collect();
+            v.sort();
+            v
+        };
+        assert!(flagged(None).is_empty());
+        assert_eq!(flagged(Some(&s1)), vec!["side"]);
+        // base is an ancestor of every branch here, local and remote alike
+        assert_eq!(flagged(Some(&base)), vec!["main", "origin/feat/x", "origin/main", "side"]);
+        // an invalid commit is not an error: nothing gets flagged
+        assert!(flagged(Some("not-a-commit")).is_empty());
     }
 
     #[test]
@@ -107,7 +154,7 @@ mod tests {
     #[test]
     fn lists_local_and_remote_branches() {
         let (_d, _r, work) = setup();
-        let b = list_branches(&CliGit, &work).unwrap();
+        let b = list_branches(&CliGit, &work, None).unwrap();
         let names: Vec<_> = b.iter().map(|b| (b.kind, b.name.as_str(), b.is_head)).collect();
         assert!(names.contains(&(BranchKind::Local, "main", true)));
         assert!(names.contains(&(BranchKind::Remote, "origin/feat/x", false)));
@@ -117,7 +164,7 @@ mod tests {
     #[test]
     fn checkout_remote_creates_tracking_branch_then_reuses_it() {
         let (_d, _r, work) = setup();
-        let remote_branch = Branch { kind: BranchKind::Remote, name: "origin/feat/x".into(), is_head: false };
+        let remote_branch = Branch { kind: BranchKind::Remote, name: "origin/feat/x".into(), is_head: false, contains: false };
         let name = checkout(&CliGit, &work, &remote_branch, &["main".to_string()]).unwrap();
         assert_eq!(name, "feat/x");
         assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feat/x");
@@ -142,7 +189,7 @@ mod tests {
         git(p, &["switch", "-q", "main"]);
         std::fs::write(p.join("f.txt"), "local edit\n").unwrap();
 
-        let other = Branch { kind: BranchKind::Local, name: "other".into(), is_head: false };
+        let other = Branch { kind: BranchKind::Local, name: "other".into(), is_head: false, contains: false };
         match checkout(&CliGit, p, &other, &[]) {
             Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("f.txt"), "{stderr}"),
             r => panic!("expected failure, got {r:?}"),
