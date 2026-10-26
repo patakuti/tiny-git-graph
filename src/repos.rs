@@ -15,7 +15,17 @@ fn is_repo(dir: &Path) -> bool {
 /// The nearest ancestor of `path` (or itself) that contains `.git`.
 pub fn find_root(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
-    path.ancestors().find(|p| is_repo(p)).map(Path::to_path_buf)
+    path.ancestors().find(|p| is_repo(p)).map(|p| strip_verbatim(p))
+}
+
+/// On Windows `canonicalize` returns `\\?\C:\...`; drop the prefix so paths read normally and
+/// match the ones typed in the config. UNC (`\\?\UNC\...`) and other forms are left alone.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p.to_path_buf(),
+    }
 }
 
 /// Collects repositories below `dir`, going at most `depth` levels down. A repository is a leaf:
@@ -131,12 +141,19 @@ mod tests {
     }
 
     #[test]
+    fn verbatim_prefix_is_removed_only_from_drive_paths() {
+        assert_eq!(strip_verbatim(Path::new(r"\\?\C:\work\repo")), PathBuf::from(r"C:\work\repo"));
+        assert_eq!(strip_verbatim(Path::new(r"\\?\UNC\srv\share")), PathBuf::from(r"\\?\UNC\srv\share"));
+        assert_eq!(strip_verbatim(Path::new("/home/a")), PathBuf::from("/home/a"));
+    }
+
+    #[test]
     fn find_root_walks_up() {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("r");
         mkrepo(&repo);
         fs::create_dir_all(repo.join("src/deep")).unwrap();
-        assert_eq!(find_root(&repo.join("src/deep")).unwrap(), repo.canonicalize().unwrap());
+        assert_eq!(find_root(&repo.join("src/deep")).unwrap(), strip_verbatim(&repo.canonicalize().unwrap()));
         assert!(find_root(&d.path().join("nonexistent")).is_none());
     }
 

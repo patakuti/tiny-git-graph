@@ -42,7 +42,7 @@ cargo build --release
 
 ## Configuration
 
-`config.toml` (Linux: `~/.config/tgg/`) is optional:
+`config.toml` (Linux: `~/.config/tgg/`, Windows: `%APPDATA%\tgg\config\`) is optional:
 
 ```toml
 roots = ["~/src", "D:/work"]   # scanned for repositories (default: ["~/CCROOT"])
@@ -54,6 +54,8 @@ theme = "dark"                 # "dark" or "light"
 font_path = ""                 # font file for Japanese text; empty = look in the usual system places
 max_graph_lanes = 16           # lanes beyond this are drawn on the last lane (1-64)
 ```
+
+On Windows write paths with forward slashes or in single quotes (`roots = ['C:\work']`); in a double-quoted TOML string `\` starts an escape.
 
 Out-of-range numbers are clamped. Key bindings are not configurable yet.
 
