@@ -55,6 +55,10 @@ pub struct App {
     status: String,
     started: std::time::Instant,
     first_frame_logged: bool,
+    /// Font file registered for Japanese text (for the `TGG_DEBUG_FONTS` report).
+    font_used: Option<crate::fonts::Japanese>,
+    /// Baseline gap measured on the first frame (before the correction), for the report.
+    font_gap: f32,
 }
 
 fn now_secs() -> u64 {
@@ -101,6 +105,8 @@ impl App {
             status: String::new(),
             started,
             first_frame_logged: false,
+            font_used: None,
+            font_gap: 0.0,
         };
         if let Some(e) = config_error {
             app.error = Some(format!("Invalid config, using defaults: {e}"));
@@ -142,8 +148,31 @@ impl App {
                 };
             }
         });
-        if crate::fonts::install_japanese_font(ctx, &self.config.font_path).is_none() {
+        self.font_used = crate::fonts::install_japanese_font(ctx, &self.config.font_path);
+        if self.font_used.is_none() {
             self.status = "No Japanese font found; CJK text may not display.".into();
+        }
+    }
+
+    /// egui centres the Japanese font's box on the line, so its baseline can sit off the Latin one.
+    /// Measure the gap once the fonts are in effect and shift the Japanese glyphs by that much.
+    fn align_japanese_font(&mut self) {
+        let Some(font) = &self.font_used else { return };
+        let size = self.config.font_size;
+        self.font_gap = crate::fonts::baseline_gap(&self.ctx, size);
+        if self.font_gap.abs() >= 0.5 {
+            font.apply(&self.ctx, self.font_gap / size);
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// `TGG_DEBUG_FONTS=1`: writes glyph baselines/ascents to `fonts-debug.log` next to `state.toml`
+    /// (the Windows build has no console, so stderr is not usable).
+    fn write_font_report(&self) {
+        let report = crate::fonts::report(&self.ctx, self.font_used.as_ref().map(|f| f.path.as_str()), self.config.font_size, self.font_gap);
+        if let Some(path) = self.dirs.as_ref().and_then(|d| d.state.parent()).map(|p| p.join("fonts-debug.log")) {
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+            let _ = std::fs::write(path, report);
         }
     }
 
@@ -448,6 +477,10 @@ impl App {
             self.first_frame_logged = true;
             if std::env::var_os("TGG_TIMING").is_some() {
                 eprintln!("first frame: {:?} after process start", self.started.elapsed());
+            }
+            self.align_japanese_font();
+            if std::env::var_os("TGG_DEBUG_FONTS").is_some() {
+                self.write_font_report();
             }
         }
         self.poll_jobs();
