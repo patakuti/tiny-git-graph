@@ -8,6 +8,8 @@ use eframe::egui::{self, Align2, EventFilter, Key, Modifiers, Order, RichText, T
 
 /// Rendering more rows than this per frame is pointless; the list is narrowed by typing anyway.
 const MAX_ROWS: usize = 200;
+/// Rows moved by `Space` / `b` (the list shows roughly this many).
+const PAGE_ROWS: isize = 10;
 
 pub struct PickerItem {
     pub text: String,
@@ -47,6 +49,11 @@ pub struct Keys {
     pub k: bool,
     pub slash: bool,
     pub tab: bool,
+    /// `g`: first row, `G`: last row, `Space` / `b` (and `Shift+Space`): a page down / up. List only.
+    pub first: bool,
+    pub last: bool,
+    pub page_down: bool,
+    pub page_up: bool,
 }
 
 pub struct Picker {
@@ -141,6 +148,20 @@ impl Picker {
         if k.up || (in_list && k.k) {
             self.move_selection(-1);
         }
+        if in_list {
+            if k.first {
+                self.move_selection(isize::MIN / 2);
+            }
+            if k.last {
+                self.move_selection(isize::MAX / 2);
+            }
+            if k.page_down {
+                self.move_selection(PAGE_ROWS);
+            }
+            if k.page_up {
+                self.move_selection(-PAGE_ROWS);
+            }
+        }
         if k.enter {
             if let Some(i) = self.chosen() {
                 return PickerEvent::Chosen(i);
@@ -166,6 +187,13 @@ impl Picker {
             if in_list {
                 keys.j = i.consume_key(Modifiers::NONE, Key::J);
                 keys.k = i.consume_key(Modifiers::NONE, Key::K);
+                // `consume_key` ignores an extra Shift, so the shifted keys are taken first.
+                keys.last = i.consume_key(Modifiers::SHIFT, Key::G);
+                keys.page_up = i.consume_key(Modifiers::SHIFT, Key::Space);
+                let plain = !i.modifiers.shift;
+                keys.first = plain && i.consume_key(Modifiers::NONE, Key::G);
+                keys.page_down = plain && i.consume_key(Modifiers::NONE, Key::Space);
+                keys.page_up |= plain && i.consume_key(Modifiers::NONE, Key::B);
                 keys.slash = i.consume_key(Modifiers::NONE, Key::Slash);
                 if keys.slash {
                     // The same keypress also arrives as text; it must not end up in the search box.
@@ -308,6 +336,27 @@ mod tests {
         p.refilter();
         assert_eq!(p.selected, 0);
         assert_eq!(p.chosen(), Some(1));
+    }
+
+    #[test]
+    fn first_last_and_page_keys_move_in_the_list_only() {
+        let names: Vec<String> = (0..30).map(|i| format!("item{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut p = Picker::new("t", items(&names), false);
+        p.handle(key(|k| k.last = true));
+        assert_eq!(p.selected, 29);
+        p.handle(key(|k| k.page_up = true));
+        assert_eq!(p.selected, 19);
+        p.handle(key(|k| k.first = true));
+        assert_eq!(p.selected, 0);
+        p.handle(key(|k| k.page_down = true));
+        assert_eq!(p.selected, 10);
+
+        p.handle(key(|k| k.slash = true));
+        assert_eq!(p.focus(), PickerFocus::Search);
+        p.handle(key(|k| k.last = true));
+        p.handle(key(|k| k.page_down = true));
+        assert_eq!(p.selected, 10, "ignored while the cursor is in the search box");
     }
 
     #[test]

@@ -1002,6 +1002,39 @@ mod tests {
     }
 
     #[test]
+    fn g_and_space_keys_navigate_the_graph_and_are_ignored_while_a_picker_is_open() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 2);
+        let last = h.app.commits.len() - 1;
+        h.frame(vec![]);
+
+        h.press(Key::G, Modifiers::SHIFT);
+        assert_eq!(h.app.view.selected(), last, "G jumps to the last commit");
+        h.press(Key::B, Modifiers::NONE);
+        assert!(h.app.view.selected() < last, "b pages back");
+        h.press(Key::G, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), 0, "g jumps to the first commit");
+        h.press(Key::Space, Modifiers::NONE);
+        assert!(h.app.view.selected() > 0, "Space pages forward");
+        h.press(Key::G, Modifiers::SHIFT);
+        h.press(Key::Space, Modifiers::SHIFT);
+        assert!(h.app.view.selected() < last, "Shift+Space pages back");
+
+        // With a picker open the keys act on the picker, not on the graph.
+        h.press(Key::G, Modifiers::NONE);
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
+        h.press(Key::G, Modifiers::SHIFT);
+        assert_eq!(h.app.view.selected(), 0);
+        let rows = picker_of(&h.app).visible_texts().len();
+        assert!(rows >= 2);
+        h.press(Key::Slash, Modifiers::NONE);
+        h.type_text("g");
+        assert_eq!(picker_of(&h.app).query(), "g", "in the search box g is text");
+    }
+
+    #[test]
     fn branch_picker_lists_branches_containing_the_selected_commit_first() {
         let f = fixture();
         let mut h = Harness::new(&f.dirs, Some(f.work.clone()));

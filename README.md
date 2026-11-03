@@ -23,7 +23,7 @@ cargo build --release
 
 - The path may be anywhere inside a repository; the nearest ancestor containing `.git` is used.
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
-- Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` page, `Home` / `End` jump,
+- Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` or `Space` / `b` (`Shift+Space` back) page, `Home` / `End` or `g` / `G` jump to the first / last loaded commit (the same keys work in the picker list),
   `y` copies the selected commit hash, `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.

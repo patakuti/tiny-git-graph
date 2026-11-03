@@ -116,8 +116,28 @@ impl GraphView {
         let mut target = None;
         ctx.input(|i| {
             // Shortcuts with modifiers (Ctrl+P, ...) belong to the app, not to list navigation.
+            // Only Shift is allowed, for `G` and `Shift+Space`.
+            let shift = i.modifiers.matches_exact(egui::Modifiers::SHIFT);
+            if shift {
+                if i.key_pressed(Key::G) {
+                    target = Some(total - 1);
+                }
+                if i.key_pressed(Key::Space) {
+                    delta -= page as isize;
+                }
+                return;
+            }
             if !i.modifiers.is_none() {
                 return;
+            }
+            if i.key_pressed(Key::Space) {
+                delta += page as isize;
+            }
+            if i.key_pressed(Key::B) {
+                delta -= page as isize;
+            }
+            if i.key_pressed(Key::G) {
+                target = Some(0);
             }
             if i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::J) {
                 delta += 1;
