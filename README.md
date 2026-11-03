@@ -29,7 +29,7 @@ cargo build --release
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
 - `?` (or `F1`) shows the key list.
-- `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches).
+- `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches; a remote branch that is the upstream of a local one is not listed, since both switch to the local branch).
   The cursor starts in the list: `j` / `k` (or `Up` / `Down`) move, `/` or `Tab` go to the search box.
   In the search box type to filter, `Tab` goes back to the list. `Enter` chooses and `Esc` closes from either place.
   `Ctrl+R` in the repository picker rescans. In the branch picker, branches that contain the commit selected in the
