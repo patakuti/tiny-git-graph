@@ -758,7 +758,7 @@ mod tests {
         std::fs::write(f.work.join("f.txt"), "local edit\n").unwrap();
 
         h.press(Key::B, Modifiers::CTRL);
-        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
         h.press_slash();
         h.type_text("origin/feat");
         h.press(Key::Enter, Modifiers::NONE);
@@ -773,7 +773,7 @@ mod tests {
 
         std::fs::remove_file(f.work.join("f.txt")).unwrap();
         h.press(Key::B, Modifiers::CTRL);
-        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
         h.press_slash();
         h.type_text("origin/feat");
         h.press(Key::Enter, Modifiers::NONE);
@@ -1012,7 +1012,7 @@ mod tests {
         h.app.view.select(i, total);
 
         h.press(Key::B, Modifiers::CTRL);
-        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
         let texts = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(texts[0], "origin/feat/x", "{texts:?}");
 
@@ -1021,7 +1021,7 @@ mod tests {
         let base = h.app.commits.iter().position(|c| c.subject == "base").unwrap();
         h.app.view.select(base, total);
         h.press(Key::B, Modifiers::CTRL);
-        h.settle("branches listed", |a| picker_branches(a) >= 3);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
         let texts = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(texts[0], "main", "{texts:?}");
     }

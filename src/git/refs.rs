@@ -17,19 +17,23 @@ pub struct Branch {
     pub is_head: bool,
     /// Contains the commit given to `list_branches` (always false when none was given).
     pub contains: bool,
+    /// For a local branch: its upstream as `origin/main` (None if it has none).
+    pub upstream: Option<String>,
 }
 
-/// Parses `%(refname)%1f%(HEAD)` lines, skipping `<remote>/HEAD`.
+/// Parses `%(refname)%1f%(HEAD)%1f%(upstream:short)` lines, skipping `<remote>/HEAD`.
 pub fn parse_branches(text: &str) -> Vec<Branch> {
     text.lines()
         .filter_map(|line| {
-            let (refname, head) = line.split_once('\x1f')?;
-            let is_head = head.trim() == "*";
+            let mut fields = line.split('\x1f');
+            let refname = fields.next()?;
+            let is_head = fields.next()?.trim() == "*";
+            let upstream = fields.next().map(str::trim).filter(|u| !u.is_empty()).map(String::from);
             if let Some(n) = refname.strip_prefix("refs/heads/") {
-                Some(Branch { kind: BranchKind::Local, name: n.to_string(), is_head, contains: false })
+                Some(Branch { kind: BranchKind::Local, name: n.to_string(), is_head, contains: false, upstream })
             } else {
                 let n = refname.strip_prefix("refs/remotes/")?;
-                (!n.ends_with("/HEAD")).then(|| Branch { kind: BranchKind::Remote, name: n.to_string(), is_head: false, contains: false })
+                (!n.ends_with("/HEAD")).then(|| Branch { kind: BranchKind::Remote, name: n.to_string(), is_head: false, contains: false, upstream: None })
             }
         })
         .collect()
@@ -37,8 +41,10 @@ pub fn parse_branches(text: &str) -> Vec<Branch> {
 
 /// Lists local and remote branches. With `contains`, each branch is flagged if the commit is reachable
 /// from it (like `git branch -a --contains`). If that second query fails, nothing is flagged.
+/// A remote branch that is the upstream of a local one is left out (picking either switches to the local
+/// branch); the local branch is flagged if either of the two contains the commit.
 pub fn list_branches(git: &dyn Git, repo: &Path, contains: Option<&str>) -> Result<Vec<Branch>, GitError> {
-    let out = git.run(repo, &["for-each-ref", "--format=%(refname)%1f%(HEAD)", "refs/heads", "refs/remotes"])?;
+    let out = git.run(repo, &["for-each-ref", "--format=%(refname)%1f%(HEAD)%1f%(upstream:short)", "refs/heads", "refs/remotes"])?;
     let mut branches = parse_branches(&String::from_utf8_lossy(&out));
     if let Some(commit) = contains {
         let found = git.run(repo, &["for-each-ref", "--contains", commit, "--format=%(refname)", "refs/heads", "refs/remotes"]);
@@ -53,6 +59,18 @@ pub fn list_branches(git: &dyn Git, repo: &Path, contains: Option<&str>) -> Resu
             }
         }
     }
+    let tracked: std::collections::HashSet<String> = branches.iter().filter_map(|b| b.upstream.clone()).collect();
+    let remote_contains: std::collections::HashSet<String> = branches
+        .iter()
+        .filter(|b| b.kind == BranchKind::Remote && b.contains && tracked.contains(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    for b in &mut branches {
+        if b.upstream.as_ref().is_some_and(|u| remote_contains.contains(u)) {
+            b.contains = true;
+        }
+    }
+    branches.retain(|b| !(b.kind == BranchKind::Remote && tracked.contains(&b.name)));
     Ok(branches)
 }
 
@@ -90,12 +108,14 @@ mod tests {
 
     #[test]
     fn parse_skips_remote_head_and_marks_current() {
-        let text = "refs/heads/main\x1f*\nrefs/heads/feat/x\x1f \nrefs/remotes/origin/HEAD\x1f \nrefs/remotes/origin/main\x1f \n";
+        let text = "refs/heads/main\x1f*\x1forigin/main\nrefs/heads/feat/x\x1f \x1f\nrefs/remotes/origin/HEAD\x1f \x1f\nrefs/remotes/origin/main\x1f \x1f\n";
         let b = parse_branches(text);
         assert_eq!(b.len(), 3);
         assert!(b[0].is_head && b[0].kind == BranchKind::Local);
+        assert_eq!(b[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!(b[1].upstream, None);
         assert_eq!(b[1].name, "feat/x");
-        assert_eq!(b[2], Branch { kind: BranchKind::Remote, name: "origin/main".into(), is_head: false, contains: false });
+        assert_eq!(b[2], Branch { kind: BranchKind::Remote, name: "origin/main".into(), is_head: false, contains: false, upstream: None });
     }
 
     #[test]
@@ -122,9 +142,40 @@ mod tests {
         assert!(flagged(None).is_empty());
         assert_eq!(flagged(Some(&s1)), vec!["side"]);
         // base is an ancestor of every branch here, local and remote alike
-        assert_eq!(flagged(Some(&base)), vec!["main", "origin/feat/x", "origin/main", "side"]);
+        // (origin/main is left out: it is main's upstream)
+        assert_eq!(flagged(Some(&base)), vec!["main", "origin/feat/x", "side"]);
         // an invalid commit is not an error: nothing gets flagged
         assert!(flagged(Some("not-a-commit")).is_empty());
+    }
+
+    #[test]
+    fn upstream_remote_is_hidden_and_its_containment_goes_to_the_local_branch() {
+        // main tracks origin/main. A peer pushes p1 to origin/main; after fetch only origin/main has p1.
+        let (d, _r, work) = setup();
+        let remote = d.path().join("remote.git");
+        git(d.path(), &["clone", "-q", remote.to_str().unwrap(), "peer"]);
+        let peer = d.path().join("peer");
+        commit(&peer, "p1");
+        git(&peer, &["push", "-q", "origin", "main"]);
+        let p1 = git(&peer, &["rev-parse", "HEAD"]).trim().to_string();
+        git(&work, &["fetch", "-q", "--all"]);
+
+        let b = list_branches(&CliGit, &work, Some(&p1)).unwrap();
+        let names: Vec<_> = b.iter().map(|b| b.name.as_str()).collect();
+        assert!(!names.contains(&"origin/main"), "{names:?}");
+        assert!(names.contains(&"origin/feat/x"), "remote-only branches stay: {names:?}");
+        let main = b.iter().find(|b| b.name == "main").unwrap();
+        assert!(main.contains, "origin/main has p1, so main is flagged");
+        assert!(!b.iter().find(|b| b.name == "origin/feat/x").unwrap().contains);
+    }
+
+    #[test]
+    fn remote_with_same_name_but_not_the_upstream_is_kept() {
+        let (_d, _r, work) = setup();
+        git(&work, &["branch", "-q", "feat/x", "main"]); // local feat/x, no upstream
+        let b = list_branches(&CliGit, &work, None).unwrap();
+        assert!(b.iter().any(|b| b.name == "origin/feat/x"));
+        assert!(b.iter().any(|b| b.name == "feat/x"));
     }
 
     #[test]
@@ -164,7 +215,7 @@ mod tests {
     #[test]
     fn checkout_remote_creates_tracking_branch_then_reuses_it() {
         let (_d, _r, work) = setup();
-        let remote_branch = Branch { kind: BranchKind::Remote, name: "origin/feat/x".into(), is_head: false, contains: false };
+        let remote_branch = Branch { kind: BranchKind::Remote, name: "origin/feat/x".into(), is_head: false, contains: false, upstream: None };
         let name = checkout(&CliGit, &work, &remote_branch, &["main".to_string()]).unwrap();
         assert_eq!(name, "feat/x");
         assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "feat/x");
@@ -189,7 +240,7 @@ mod tests {
         git(p, &["switch", "-q", "main"]);
         std::fs::write(p.join("f.txt"), "local edit\n").unwrap();
 
-        let other = Branch { kind: BranchKind::Local, name: "other".into(), is_head: false, contains: false };
+        let other = Branch { kind: BranchKind::Local, name: "other".into(), is_head: false, contains: false, upstream: None };
         match checkout(&CliGit, p, &other, &[]) {
             Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("f.txt"), "{stderr}"),
             r => panic!("expected failure, got {r:?}"),
