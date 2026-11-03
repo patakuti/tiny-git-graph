@@ -38,6 +38,8 @@ cargo build --release
   (e.g. conflicting local changes), its message is shown; `Esc` dismisses it. tgg never stashes.
 - The window must have focus to receive keys.
 - `TGG_TIMING=1` prints the time until the first frame to stderr.
+- If the window cannot be created (for example no usable OpenGL) or the program panics, the message is appended to `error.log` next to `state.toml`; the Windows build has no console to show it. In a VirtualBox guest, `egui_glow requires opengl 2.0+` means 3D acceleration is off: enable it in the VM settings and install the Guest Additions.
+- `TGG_DEBUG_FONTS=1` writes `fonts-debug.log` (next to `state.toml`) with the font in use, the measured baseline gap between Latin and Japanese glyphs (corrected automatically at startup) and where egui placed each glyph. For font alignment problems, mainly on Windows where there is no console.
 - A system Japanese font is loaded automatically (Ubuntu: Noto Sans CJK, Takao, ...).
 
 ## Configuration
