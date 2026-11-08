@@ -9,7 +9,7 @@ Git operations are delegated to the `git` command, so authentication uses your e
 ## Status
 
 Commit graph (lanes, merges, ref labels), fuzzy repository and branch switchers, fetch and fast-forward pull,
-dark / light theme. Developed and tested on Ubuntu; Windows is not verified yet.
+dark / light theme. Verified on Ubuntu and Windows.
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -44,7 +44,7 @@ cargo build --release
 
 ## Configuration
 
-`config.toml` (Linux: `~/.config/tgg/`, Windows: `%APPDATA%\tgg\config\`) is optional:
+`config.toml` (see [Files](#files) for its location) is optional:
 
 ```toml
 roots = ["~/src", "D:/work"]   # scanned for repositories (default: ["~/CCROOT"])
@@ -61,9 +61,17 @@ On Windows write paths with forward slashes or in single quotes (`roots = ['C:\w
 
 Out-of-range numbers are clamped. Key bindings are not configurable yet.
 
-The repository list is cached (`~/.cache/tgg/repos.toml`) and only rescanned with `Ctrl+R`;
-recent repositories are kept in `~/.local/share/tgg/state.toml`.
-Set `TGG_HOME=<dir>` to keep all three files in one folder (handy for trying tgg without touching real settings).
+## Files
+
+| File | Linux | Windows |
+|---|---|---|
+| `config.toml` (settings, optional) | `~/.config/tgg/` | `%APPDATA%\tgg\config\` |
+| `state.toml` (recent repositories) | `~/.local/share/tgg/` | `%LOCALAPPDATA%\tgg\data\` |
+| `repos.toml` (repository list cache) | `~/.cache/tgg/` | `%LOCALAPPDATA%\tgg\cache\` |
+| `error.log`, `fonts-debug.log` | next to `state.toml` | next to `state.toml` |
+
+The repository list is only rescanned with `Ctrl+R` in the repository picker.
+Set `TGG_HOME=<dir>` to keep `config.toml`, `state.toml` and `repos.toml` in one folder (handy for trying tgg without touching real settings).
 
 ## Release build
 
