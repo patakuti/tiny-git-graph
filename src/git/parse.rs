@@ -219,6 +219,8 @@ fn display_line(s: &str) -> String {
 /// from the first `@@` on are classified by their first character.
 pub fn parse_diff_body(text: &str, max_lines: usize) -> FileDiff {
     let mut d = FileDiff::default();
+    // Header lines seen before the first hunk; kept only when the file has no hunk at all.
+    let mut pre_meta = Vec::new();
     let mut in_hunks = false;
     for line in text.lines() {
         if !in_hunks {
@@ -228,7 +230,7 @@ pub fn parse_diff_body(text: &str, max_lines: usize) -> FileDiff {
                 if line.starts_with("Binary files ") || line == "GIT binary patch" {
                     d.binary = true;
                 } else if META_PREFIXES.iter().any(|p| line.starts_with(p)) {
-                    d.lines.push(DiffLine { kind: DiffKind::Meta, text: line.to_string() });
+                    pre_meta.push(DiffLine { kind: DiffKind::Meta, text: line.to_string() });
                 }
                 continue;
             }
@@ -248,6 +250,8 @@ pub fn parse_diff_body(text: &str, max_lines: usize) -> FileDiff {
     }
     if d.binary {
         d.lines.clear(); // only "Binary" is shown; the header lines would be noise
+    } else if d.lines.is_empty() {
+        d.lines = pre_meta;
     }
     d
 }
@@ -354,6 +358,8 @@ mod tests {
         assert!(bin.binary && bin.lines.is_empty());
         let new_bin = parse_diff_body("diff --git a/b b/b\nnew file mode 100644\nindex 0..2\nBinary files /dev/null and b/b differ\n", 100);
         assert!(new_bin.binary && new_bin.lines.is_empty());
+        let added = parse_diff_body("diff --git a/x b/x\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+x\n", 100);
+        assert_eq!(added.lines.len(), 2, "with a hunk the header lines are not shown: {:?}", added.lines);
         let mode = parse_diff_body("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n", 100);
         assert_eq!(mode.lines.len(), 2);
         assert!(mode.lines.iter().all(|l| l.kind == DiffKind::Meta));

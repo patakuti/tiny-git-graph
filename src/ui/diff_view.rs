@@ -10,7 +10,7 @@ use eframe::egui::{self, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Te
 /// Rows of the file list shown before it scrolls.
 const FILE_ROWS: f32 = 8.0;
 /// Lines of the commit message body shown under the subject.
-const BODY_LINES: usize = 4;
+const BODY_LINES: usize = 3;
 
 #[derive(Default)]
 pub struct DiffView {
@@ -150,7 +150,8 @@ impl DiffView {
         }
         if let Some(files) = &self.files {
             if !files.body.is_empty() {
-                let mut lines = files.body.lines();
+                // Blank lines between paragraphs only waste room here.
+                let mut lines = files.body.lines().filter(|l| !l.trim().is_empty());
                 let shown: Vec<&str> = lines.by_ref().take(BODY_LINES).collect();
                 let more = lines.next().is_some();
                 let mut text = shown.join("\n");
