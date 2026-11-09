@@ -246,6 +246,9 @@ pub fn parse_diff_body(text: &str, max_lines: usize) -> FileDiff {
         };
         d.lines.push(DiffLine { kind, text: display_line(line) });
     }
+    if d.binary {
+        d.lines.clear(); // only "Binary" is shown; the header lines would be noise
+    }
     d
 }
 
@@ -349,6 +352,8 @@ mod tests {
     fn diff_body_binary_and_mode_only_and_rename_only() {
         let bin = parse_diff_body("diff --git a/b b/b\nindex 1..2 100644\nBinary files a/b and b/b differ\n", 100);
         assert!(bin.binary && bin.lines.is_empty());
+        let new_bin = parse_diff_body("diff --git a/b b/b\nnew file mode 100644\nindex 0..2\nBinary files /dev/null and b/b differ\n", 100);
+        assert!(new_bin.binary && new_bin.lines.is_empty());
         let mode = parse_diff_body("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n", 100);
         assert_eq!(mode.lines.len(), 2);
         assert!(mode.lines.iter().all(|l| l.kind == DiffKind::Meta));
