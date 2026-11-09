@@ -5,8 +5,10 @@ use crate::graph::{GraphRow, Layout};
 use crate::job::{Job, JobKind, JobOutput, JobRunner};
 use crate::repos::{self, Cache};
 use crate::state::State;
+use crate::ui::diff_view::DiffView;
 use crate::ui::graph_view::GraphView;
 use crate::ui::help;
+use crate::ui::nav::NavKeys;
 use crate::ui::picker::{Picker, PickerEvent, PickerItem};
 #[cfg(test)]
 use crate::ui::picker::PickerFocus;
@@ -20,6 +22,13 @@ const PREFETCH_ROWS: usize = 100;
 enum PickerKind {
     Repo(Vec<PathBuf>),
     Branch(Vec<Branch>),
+}
+
+/// Which pane the movement keys act on while the diff area is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Focus {
+    Graph,
+    Diff,
 }
 
 struct ActivePicker {
@@ -51,6 +60,14 @@ pub struct App {
     op: Option<String>,
     picker: Option<ActivePicker>,
     help_open: bool,
+    /// The diff area under the graph; None while it is closed (nothing is loaded then).
+    diff: Option<DiffView>,
+    focus: Focus,
+    /// Commit whose file list is being loaded. At most one such job runs; when it ends, `sync_diff` asks for
+    /// whatever is selected by then, so held-down keys do not pile up git processes.
+    files_req: Option<String>,
+    /// (commit, path) of the patch being loaded; same rule.
+    diff_req: Option<(String, String)>,
     error: Option<String>,
     status: String,
     started: std::time::Instant,
@@ -101,6 +118,10 @@ impl App {
             op: None,
             picker: None,
             help_open: false,
+            diff: None,
+            focus: Focus::Graph,
+            files_req: None,
+            diff_req: None,
             error: None,
             status: String::new(),
             started,
@@ -202,6 +223,9 @@ impl App {
         self.has_more = false;
         self.error = None;
         self.op = None;
+        if let Some(d) = &mut self.diff {
+            d.reset("");
+        }
         self.state.touch(&path, now_secs());
         self.save_state();
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -329,9 +353,40 @@ impl App {
         }
     }
 
+    /// Opens the diff area (focus on the graph) or closes it, dropping what it showed.
+    fn toggle_diff(&mut self) {
+        self.focus = Focus::Graph;
+        self.diff = if self.diff.is_some() { None } else { Some(DiffView::new()) };
+    }
+
+    /// Keeps the diff area on the selected commit: starts the next load that is missing, if none of that
+    /// kind is running.
+    fn sync_diff(&mut self) {
+        let (Some(repo), Some(d)) = (self.repo.clone(), self.diff.as_mut()) else { return };
+        let Some(commit) = self.commits.get(self.view.selected()) else { return };
+        if d.commit() != commit.id {
+            d.reset(&commit.id);
+        }
+        if d.needs_files() && self.files_req.is_none() {
+            self.files_req = Some(commit.id.clone());
+            self.runner.spawn(Some(self.generation), Job::LoadCommitFiles { repo, id: commit.id.clone() });
+        } else if self.diff_req.is_none() {
+            if let Some(file) = d.needs_diff().cloned() {
+                self.diff_req = Some((commit.id.clone(), file.path.clone()));
+                self.runner.spawn(Some(self.generation), Job::LoadFileDiff { repo, id: commit.id.clone(), file });
+            }
+        }
+    }
+
     fn poll_jobs(&mut self) {
         while let Some(res) = self.runner.try_recv() {
             if res.generation.is_some_and(|g| g != self.generation) {
+                // The request is over even though its result is unused; `sync_diff` asks again.
+                match res.kind {
+                    JobKind::CommitFiles => self.files_req = None,
+                    JobKind::FileDiff => self.diff_req = None,
+                    _ => {}
+                }
                 continue;
             }
             match res.output {
@@ -339,6 +394,18 @@ impl App {
                     self.loading = false;
                     self.has_more = page.has_more;
                     self.add_commits(page.commits, reset);
+                }
+                Ok(JobOutput::CommitFiles { id, files }) => {
+                    self.files_req = None;
+                    if let Some(d) = &mut self.diff {
+                        d.set_files(&id, files);
+                    }
+                }
+                Ok(JobOutput::FileDiff { id, path, diff }) => {
+                    self.diff_req = None;
+                    if let Some(d) = &mut self.diff {
+                        d.set_diff(&id, &path, diff);
+                    }
                 }
                 Ok(JobOutput::GitVersion(v)) => self.status = v,
                 Ok(JobOutput::Repos(found)) => {
@@ -396,6 +463,18 @@ impl App {
                         // Reload first: it clears the error, which is set right after.
                         self.reload();
                         self.error = Some(e.user_message());
+                    }
+                    JobKind::CommitFiles => {
+                        let req = self.files_req.take();
+                        if let Some(d) = self.diff.as_mut().filter(|d| req.as_deref() == Some(d.commit())) {
+                            d.set_error(e.to_string());
+                        }
+                    }
+                    JobKind::FileDiff => {
+                        let req = self.diff_req.take();
+                        if let Some(d) = self.diff.as_mut().filter(|d| req.as_ref().is_some_and(|(id, _)| id == d.commit())) {
+                            d.set_error(e.to_string());
+                        }
                     }
                     JobKind::Scan => self.scanning = false,
                     JobKind::Branches => {
@@ -497,7 +576,7 @@ impl App {
         } else if self.picker.is_some() {
             self.handle_picker();
         } else {
-            let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help) = ui.input(|i| {
+            let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff) = ui.input(|i| {
                 (
                     i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                     i.modifiers.ctrl && i.key_pressed(egui::Key::B),
@@ -507,6 +586,7 @@ impl App {
                     i.modifiers.is_none() && i.key_pressed(egui::Key::P),
                     // `?` needs Shift on most layouts, so modifiers are not checked here.
                     i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
+                    i.modifiers.is_none() && i.key_pressed(egui::Key::D),
                 )
             });
             if show_help {
@@ -521,12 +601,31 @@ impl App {
                 self.start_remote_op(JobKind::Fetch);
             } else if pull {
                 self.start_remote_op(JobKind::Pull);
+            } else if toggle_diff {
+                self.toggle_diff();
             } else if esc {
-                self.error = None;
+                if self.error.is_some() {
+                    self.error = None;
+                } else if self.diff.is_some() {
+                    self.toggle_diff();
+                }
             }
-            if let Some(hash) = self.view.handle_keys(ui.ctx(), &self.commits) {
-                self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
-                ui.ctx().copy_text(hash);
+            // Tab switches the focus only while the diff area is open; it is consumed so egui does not
+            // use it to move widget focus.
+            if self.diff.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                self.focus = if self.focus == Focus::Graph { Focus::Diff } else { Focus::Graph };
+            }
+            let nav = NavKeys::read(ui.ctx());
+            match (&mut self.diff, self.focus) {
+                (Some(d), Focus::Diff) => d.navigate(&nav),
+                _ => self.view.navigate(&nav, self.commits.len()),
+            }
+            if nav.copy {
+                if let Some(c) = self.commits.get(self.view.selected()) {
+                    let hash = c.id.clone();
+                    self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
+                    ui.ctx().copy_text(hash);
+                }
             }
         }
         // Ctrl+P / Ctrl+B also work while the other picker is open.
@@ -564,8 +663,26 @@ impl App {
             });
         }
 
+        self.sync_diff();
+        if let Some(d) = &mut self.diff {
+            let avail = ui.available_height();
+            let focused = self.focus == Focus::Diff;
+            let commit = self.commits.get(self.view.selected());
+            egui::Panel::bottom("diff")
+                .resizable(true)
+                .default_size(avail * 0.45)
+                .min_size(120.0_f32.min(avail * 0.5))
+                .max_size(avail * 0.7)
+                .show(ui, |ui| d.show(ui, commit, focused));
+        }
+
         egui::CentralPanel::default_margins().show(ui, |ui| {
             let out = self.view.show(ui, &self.commits, &self.rows, self.layout.max_lanes());
+            if self.diff.is_some() && self.focus == Focus::Graph {
+                // The focused pane has the stronger border; the diff area draws its own.
+                let r = ui.max_rect();
+                ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(3.0, ui.visuals().selection.stroke.color));
+            }
             let total = self.commits.len();
             if self.has_more && !self.loading && out.visible_end + PREFETCH_ROWS >= total {
                 self.request_page(total, false);
@@ -1057,5 +1174,175 @@ mod tests {
         h.settle("branches listed", |a| picker_branches(a) >= 2);
         let texts = picker_of(&h.app).visible_texts().iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(texts[0], "main", "{texts:?}");
+    }
+
+    /// Two commits on top of the fixture history: "two files" (a.txt, b.txt) and "one file" (c.txt).
+    fn add_file_commits(f: &Fixture) {
+        for (names, msg) in [(&["a.txt", "b.txt"][..], "two files"), (&["c.txt"][..], "one file")] {
+            for n in names {
+                std::fs::write(f.work.join(n), format!("{n}\nline\n")).unwrap();
+                git(&f.work, &["add", n]);
+            }
+            git(&f.work, &["commit", "-q", "-m", msg]);
+        }
+    }
+
+    /// The diff area shows the selected commit and its first patch has arrived.
+    fn diff_ready(a: &App) -> bool {
+        a.diff.as_ref().is_some_and(|d| {
+            a.commits.get(a.view.selected()).is_some_and(|c| c.id == d.commit()) && d.selected_file().is_some() && d.needs_diff().is_none()
+        })
+    }
+
+    /// Selects the commit with this subject (history order depends on commit dates, so no fixed index).
+    fn select_subject(h: &mut Harness, subject: &str) {
+        let i = h.app.commits.iter().position(|c| c.subject == subject).unwrap();
+        let total = h.app.commits.len();
+        h.app.view.select(i, total);
+        h.frame(vec![]);
+    }
+
+    fn diff_file(a: &App) -> String {
+        a.diff.as_ref().and_then(|d| d.selected_file()).map(|f| f.path.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn d_opens_the_diff_of_the_selected_commit_follows_the_selection_and_esc_closes_it() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+        assert!(h.app.diff.is_none(), "closed at start, nothing loaded");
+
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff of the first commit", diff_ready);
+        assert_eq!(h.app.commits[0].subject, "one file");
+        assert_eq!(diff_file(&h.app), "c.txt");
+        assert_eq!(h.app.focus, Focus::Graph, "the focus starts on the graph");
+
+        h.press(Key::J, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), 1, "j in the graph moves the commit");
+        h.settle("diff follows", diff_ready);
+        assert_ne!(diff_file(&h.app), "c.txt", "it shows the second commit now");
+        select_subject(&mut h, "two files");
+        h.settle("diff of 'two files'", diff_ready);
+        assert_eq!(diff_file(&h.app), "a.txt");
+
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.diff.is_none(), "Esc closes the diff");
+        h.press(Key::J, Modifiers::NONE);
+        h.frame(vec![]);
+        assert!(h.app.files_req.is_none() && h.app.diff_req.is_none(), "nothing is loaded while it is closed");
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("reopened on the selected commit", |a| {
+            let sel = a.commits.get(a.view.selected()).map(|c| c.id.as_str());
+            a.diff.as_ref().is_some_and(|d| Some(d.commit()) == sel && !d.needs_files()) && a.files_req.is_none()
+        });
+        h.press(Key::D, Modifiers::NONE);
+        assert!(h.app.diff.is_none(), "d closes it as well");
+    }
+
+    #[test]
+    fn tab_moves_the_keys_between_the_graph_and_the_file_list() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Graph, "Tab does nothing while the diff is closed");
+
+        select_subject(&mut h, "two files");
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff of 'two files'", diff_ready);
+        assert_eq!(diff_file(&h.app), "a.txt");
+        let commit = h.app.view.selected();
+
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Diff);
+        h.press(Key::J, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), commit, "j with the diff focused does not move the commit");
+        assert_eq!(diff_file(&h.app), "b.txt", "it chooses the next file");
+        h.settle("patch of b.txt", diff_ready);
+        h.press(Key::K, Modifiers::NONE);
+        assert_eq!(diff_file(&h.app), "a.txt");
+        h.press(Key::G, Modifiers::SHIFT);
+        assert_eq!(diff_file(&h.app), "b.txt", "G jumps to the last file");
+        h.press(Key::G, Modifiers::NONE);
+        assert_eq!(diff_file(&h.app), "a.txt");
+        h.press(Key::Y, Modifiers::NONE);
+        assert!(h.app.status.starts_with("Copied "), "y copies the commit hash whichever pane has the focus");
+
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Graph);
+        h.press(Key::K, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), commit - 1, "back on the graph, k moves the commit");
+
+        h.press(Key::Tab, Modifiers::NONE);
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.diff.is_none() && h.app.focus == Focus::Graph, "closing resets the focus");
+    }
+
+    #[test]
+    fn diff_keys_are_ignored_while_a_picker_or_the_help_is_open_and_esc_dismisses_an_error_first() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+
+        h.press(Key::B, Modifiers::CTRL);
+        h.press(Key::D, Modifiers::NONE);
+        assert!(h.app.diff.is_none(), "d in a picker is not a command");
+        h.press(Key::Escape, Modifiers::NONE);
+        h.press(Key::Questionmark, Modifiers::NONE);
+        h.press(Key::D, Modifiers::NONE);
+        assert!(h.app.diff.is_none(), "d while the help is open is not a command");
+        h.press(Key::Escape, Modifiers::NONE);
+
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff", diff_ready);
+        h.app.error = Some("boom".into());
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.error.is_none() && h.app.diff.is_some(), "the first Esc dismisses the error");
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.diff.is_none(), "the second closes the diff");
+    }
+
+    #[test]
+    fn holding_a_key_keeps_at_most_one_load_per_kind_and_ends_on_the_selected_commit() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff", diff_ready);
+        // Many selection changes in a row without waiting for git.
+        for _ in 0..2 {
+            h.press(Key::J, Modifiers::NONE);
+            h.press(Key::K, Modifiers::NONE);
+        }
+        h.press(Key::J, Modifiers::NONE);
+        let want = h.app.commits[h.app.view.selected()].id.clone();
+        h.settle("diff shows the final commit", diff_ready);
+        assert_eq!(h.app.diff.as_ref().unwrap().commit(), want);
+        assert_eq!(h.app.commits[h.app.view.selected()].id, want);
+    }
+
+    #[test]
+    fn switching_repository_with_the_diff_open_shows_the_other_repository() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff", diff_ready);
+
+        h.app.open_repo(f.other.clone());
+        h.settle("other repository loaded", |a| a.commits.iter().any(|c| c.subject == "日本語の件名"));
+        h.frame(vec![]);
+        assert!(h.app.diff.is_some(), "the area stays open");
+        h.settle("no changes shown for the empty commit", |a| {
+            a.diff.as_ref().is_some_and(|d| a.commits.first().is_some_and(|c| c.id == d.commit()) && d.needs_files() == false)
+        });
+        assert!(h.app.diff.as_ref().unwrap().selected_file().is_none(), "the empty commit has no files");
     }
 }

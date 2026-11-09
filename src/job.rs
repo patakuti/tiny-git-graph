@@ -1,7 +1,9 @@
 //! Runs git work on background threads and hands results back to the UI thread.
 
+use crate::git::diff::{self, CommitFiles};
 use crate::git::log::{load_page, Page};
 use crate::git::ops::{self, PullOutcome};
+use crate::git::parse::{FileChange, FileDiff};
 use crate::git::refs::{checkout, list_branches, Branch};
 use crate::git::{CliGit, Git, GitError};
 use crate::repos;
@@ -14,6 +16,10 @@ pub enum Job {
     LoadLog { repo: PathBuf, offset: usize, page_size: usize, reset: bool },
     /// `commit`: flag branches that contain it.
     LoadBranches { repo: PathBuf, commit: Option<String> },
+    /// Changed files and message body of a commit.
+    LoadCommitFiles { repo: PathBuf, id: String },
+    /// The patch of one file of a commit.
+    LoadFileDiff { repo: PathBuf, id: String, file: FileChange },
     /// `locals` are the local branch names known when the picker was opened.
     Checkout { repo: PathBuf, branch: Branch, locals: Vec<String> },
     Fetch { repo: PathBuf },
@@ -27,6 +33,8 @@ pub enum Job {
 pub enum JobKind {
     Log,
     Branches,
+    CommitFiles,
+    FileDiff,
     Checkout,
     Fetch,
     Pull,
@@ -39,6 +47,8 @@ impl Job {
         match self {
             Job::LoadLog { .. } => JobKind::Log,
             Job::LoadBranches { .. } => JobKind::Branches,
+            Job::LoadCommitFiles { .. } => JobKind::CommitFiles,
+            Job::LoadFileDiff { .. } => JobKind::FileDiff,
             Job::Checkout { .. } => JobKind::Checkout,
             Job::Fetch { .. } => JobKind::Fetch,
             Job::Pull { .. } => JobKind::Pull,
@@ -51,6 +61,9 @@ impl Job {
 pub enum JobOutput {
     Log { page: Page, reset: bool },
     Branches(Vec<Branch>),
+    /// `id` says which commit this is for; the UI drops it if the selection has moved on.
+    CommitFiles { id: String, files: CommitFiles },
+    FileDiff { id: String, path: String, diff: FileDiff },
     /// Name of the local branch now checked out.
     Switched(String),
     /// A remote operation finished; the text is a short summary for the status bar.
@@ -103,6 +116,12 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
             load_page(git, &repo, offset, page_size).map(|page| JobOutput::Log { page, reset })
         }
         Job::LoadBranches { repo, commit } => list_branches(git, &repo, commit.as_deref()).map(JobOutput::Branches),
+        Job::LoadCommitFiles { repo, id } => {
+            diff::commit_files(git, &repo, &id).map(|files| JobOutput::CommitFiles { id, files })
+        }
+        Job::LoadFileDiff { repo, id, file } => {
+            diff::file_diff(git, &repo, &id, &file).map(|d| JobOutput::FileDiff { id, path: file.path, diff: d })
+        }
         Job::Checkout { repo, branch, locals } => checkout(git, &repo, &branch, &locals).map(JobOutput::Switched),
         Job::Fetch { repo } => ops::fetch(git, &repo).map(JobOutput::OpDone),
         Job::Pull { repo } => ops::pull(git, &repo).map(|o| match o {
