@@ -8,8 +8,8 @@ Git operations are delegated to the `git` command, so authentication uses your e
 
 ## Status
 
-Commit graph (lanes, merges, ref labels), fuzzy repository and branch switchers, fetch and fast-forward pull,
-dark / light theme. Verified on Ubuntu and Windows.
+Commit graph (lanes, merges, ref labels), diff of the selected commit, fuzzy repository and branch switchers,
+fetch and fast-forward pull, dark / light theme. Verified on Ubuntu and Windows.
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -25,6 +25,11 @@ cargo build --release
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
 - Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` or `Space` / `b` (`Shift+Space` back) page, `Home` / `End` or `g` / `G` jump to the first / last loaded commit (the same keys work in the picker list),
   `y` copies the selected commit hash, `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
+- `d` opens the diff of the selected commit under the graph (`d` or `Esc` closes it). It shows the commit message, the changed
+  files (status, `+added -deleted`, renames as `old -> new`) and the patch of the selected file; for a merge commit the diff is against
+  its first parent. Nothing is loaded while it is closed. The focus starts on the graph: `j` / `k` change the commit and the diff follows.
+  `Tab` moves the focus to the diff: there `j` / `k` choose the file, `g` / `G` the first / last file, `Space` / `b` (or `PageDown` / `PageUp`) scroll the patch.
+  The border above the focused part is highlighted. Binary files show "Binary file", patches are cut at 5000 lines, long lines are cut at the window edge. The height can be changed by dragging the border.
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.

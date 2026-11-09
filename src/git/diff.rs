@@ -162,6 +162,21 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_patch_is_cut_at_the_line_limit() {
+        let d = init_repo();
+        let p = d.path();
+        let text: String = (0..(MAX_DIFF_LINES + 500)).map(|i| format!("line {i}\n")).collect();
+        write(p, "big.txt", &text);
+        add_commit(p, "big");
+        let id = head(p);
+        let c = commit_files(&CliGit, p, &id).unwrap();
+        assert_eq!(c.files[0].added, Some((MAX_DIFF_LINES + 500) as u32));
+        let diff = file_diff(&CliGit, p, &id, &c.files[0]).unwrap();
+        assert!(diff.truncated);
+        assert_eq!(diff.lines.len(), MAX_DIFF_LINES);
+    }
+
+    #[test]
     fn empty_commit_has_no_files_and_bad_id_is_an_error() {
         let d = init_repo();
         let p = d.path();

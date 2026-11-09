@@ -132,6 +132,9 @@ impl DiffView {
     /// Draws the area. `commit` is the selected commit (for the header); `focused` is whether the diff
     /// has the keyboard focus.
     pub fn show(&mut self, ui: &mut egui::Ui, commit: Option<&Commit>, focused: bool) {
+        // A panel is as tall as what is drawn in it, so fill the height it was given; otherwise the border
+        // would jump whenever the content gets shorter (another commit, fewer files).
+        ui.set_min_height(ui.available_height());
         let dark = ui.visuals().dark_mode;
         let accent = ui.visuals().selection.stroke.color;
         let top = ui.max_rect().top();
