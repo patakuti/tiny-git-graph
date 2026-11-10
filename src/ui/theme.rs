@@ -69,6 +69,15 @@ pub fn diff_colors(dark: bool) -> DiffColors {
     }
 }
 
+/// Background of rows that match the active search.
+pub fn search_tint(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgba_premultiplied(0x50, 0x46, 0x00, 0x50)
+    } else {
+        Color32::from_rgba_premultiplied(0x60, 0x58, 0x00, 0x60)
+    }
+}
+
 pub fn status_color(letter: char, dark: bool) -> Color32 {
     let c = diff_colors(dark);
     match letter {

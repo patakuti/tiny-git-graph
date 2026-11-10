@@ -1,5 +1,5 @@
 use crate::config::{self, Config, Dirs, Theme};
-use crate::git::parse::Commit;
+use crate::git::parse::{Commit, RefLabel};
 use crate::git::refs::{Branch, BranchKind};
 use crate::graph::{GraphRow, Layout};
 use crate::job::{Job, JobKind, JobOutput, JobRunner};
@@ -8,7 +8,8 @@ use crate::state::State;
 use crate::ui::diff_view::DiffView;
 use crate::ui::graph_view::GraphView;
 use crate::ui::help;
-use crate::ui::nav::NavKeys;
+use crate::ui::nav::{Focus, NavKeys};
+use crate::ui::search::{self, Query, SearchState};
 use crate::ui::picker::{Picker, PickerEvent, PickerItem};
 #[cfg(test)]
 use crate::ui::picker::PickerFocus;
@@ -22,13 +23,6 @@ const PREFETCH_ROWS: usize = 100;
 enum PickerKind {
     Repo(Vec<PathBuf>),
     Branch(Vec<Branch>),
-}
-
-/// Which pane the movement keys act on while the diff area is open.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Focus {
-    Graph,
-    Diff,
 }
 
 struct ActivePicker {
@@ -63,6 +57,8 @@ pub struct App {
     /// The diff area under the graph; None while it is closed (nothing is loaded then).
     diff: Option<DiffView>,
     focus: Focus,
+    /// `/` search state per area, in `Focus` order (graph, files, patch).
+    searches: [SearchState; 3],
     /// Commit whose file list is being loaded. At most one such job runs; when it ends, `sync_diff` asks for
     /// whatever is selected by then, so held-down keys do not pile up git processes.
     files_req: Option<String>,
@@ -76,6 +72,17 @@ pub struct App {
     font_used: Option<crate::fonts::Japanese>,
     /// Baseline gap measured on the first frame (before the correction), for the report.
     font_gap: f32,
+}
+
+/// Whether a commit matches a search: subject, author, hash or the name of a branch / tag on it.
+fn commit_matches(c: &Commit, q: &Query) -> bool {
+    q.is_match(&c.subject)
+        || q.is_match(&c.author)
+        || q.is_match(&c.id)
+        || c.refs.iter().any(|r| match r {
+            RefLabel::LocalBranch(n) | RefLabel::RemoteBranch(n) | RefLabel::Tag(n) => q.is_match(n),
+            RefLabel::Head => false,
+        })
 }
 
 fn now_secs() -> u64 {
@@ -120,6 +127,7 @@ impl App {
             help_open: false,
             diff: None,
             focus: Focus::Graph,
+            searches: Default::default(),
             files_req: None,
             diff_req: None,
             error: None,
@@ -226,6 +234,7 @@ impl App {
         if let Some(d) = &mut self.diff {
             d.reset("");
         }
+        self.searches = Default::default();
         self.state.touch(&path, now_secs());
         self.save_state();
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -357,6 +366,101 @@ impl App {
     fn toggle_diff(&mut self) {
         self.focus = Focus::Graph;
         self.diff = if self.diff.is_some() { None } else { Some(DiffView::new()) };
+        if self.diff.is_none() {
+            // The file list and the patch are gone, and so are their searches.
+            self.searches[Focus::Files.index()].clear();
+            self.searches[Focus::Patch.index()].clear();
+        }
+    }
+
+    /// The area the keys act on: the graph unless the diff is open and has the focus.
+    fn area(&self) -> Focus {
+        if self.diff.is_some() {
+            self.focus
+        } else {
+            Focus::Graph
+        }
+    }
+
+    /// Row the cursor is on in `area` (commit, file or patch line).
+    fn area_position(&self, area: Focus) -> usize {
+        match (area, &self.diff) {
+            (Focus::Files, Some(d)) => d.selected_index(),
+            (Focus::Patch, Some(d)) => d.patch_cursor(),
+            _ => self.view.selected(),
+        }
+    }
+
+    /// Moves the cursor of `area` to `row`.
+    fn goto(&mut self, area: Focus, row: usize) {
+        match (area, &mut self.diff) {
+            (Focus::Files, Some(d)) => d.select_file(row),
+            (Focus::Patch, Some(d)) => d.set_patch_cursor(row),
+            _ => self.view.select(row, self.commits.len()),
+        }
+    }
+
+    fn start_search(&mut self) {
+        let area = self.area();
+        let origin = self.area_position(area);
+        self.searches[area.index()].start(origin);
+    }
+
+    /// `n` / `N`: the next or previous match in the focused area.
+    fn search_step(&mut self, forward: bool) {
+        let area = self.area();
+        let pos = self.area_position(area);
+        if let Some(row) = self.searches[area.index()].step(pos, forward) {
+            self.goto(area, row);
+        }
+    }
+
+    /// Keys while the search bar has the keyboard: `Enter` keeps the search, `Esc` cancels it and goes back.
+    /// Typing is handled by the text field itself; nothing else is a command now.
+    fn handle_search_keys(&mut self, ui: &mut egui::Ui) {
+        let (enter, esc) = ui.input_mut(|i| {
+            (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter), i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        });
+        let area = self.area();
+        let search = &mut self.searches[area.index()];
+        if esc {
+            let origin = search.origin();
+            search.clear();
+            self.goto(area, origin);
+        } else if enter {
+            if search.query.is_empty() {
+                search.clear();
+            } else {
+                search.commit();
+            }
+        }
+    }
+
+    /// Recomputes the matches of every visible search whose query or data changed, and while typing moves to
+    /// the first match from where the search started.
+    fn refresh_search(&mut self) {
+        for area in Focus::ALL {
+            let i = area.index();
+            if !self.searches[i].visible() {
+                continue;
+            }
+            let mut st = std::mem::take(&mut self.searches[i]);
+            let moved = match (area, &self.diff) {
+                (Focus::Graph, _) => {
+                    let commits = &self.commits;
+                    let stamp = (self.generation << 40) ^ commits.len() as u64;
+                    st.refresh(stamp, |q| (0..commits.len()).filter(|&c| commit_matches(&commits[c], q)).collect())
+                }
+                (Focus::Files, Some(d)) => st.refresh(d.files_stamp(), |q| d.file_matches(q)),
+                (Focus::Patch, Some(d)) => st.refresh(d.patch_stamp(), |q| d.patch_matches(q)),
+                _ => false,
+            };
+            let target = (moved && st.editing).then(|| st.first_from(st.origin()).unwrap_or(st.origin()));
+            self.searches[i] = st;
+            if let Some(row) = target {
+                self.goto(area, row);
+            }
+        }
     }
 
     /// Keeps the diff area on the selected commit: starts the next load that is missing, if none of that
@@ -543,6 +647,88 @@ impl App {
     }
 }
 
+impl App {
+    /// Keys of the main screen (no picker, help or search bar has the keyboard).
+    fn handle_main_keys(&mut self, ui: &mut egui::Ui) {
+        let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff, step) = ui.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(egui::Key::P),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::B),
+                (i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::CTRL)) && i.key_pressed(egui::Key::R),
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.is_none() && i.key_pressed(egui::Key::F),
+                i.modifiers.is_none() && i.key_pressed(egui::Key::P),
+                // `?` needs Shift on most layouts, so modifiers are not checked here.
+                i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
+                i.modifiers.is_none() && i.key_pressed(egui::Key::D),
+                // `n` / `N`: the next / previous search match (forward unless Shift is held).
+                (i.key_pressed(egui::Key::N) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command).then_some(!i.modifiers.shift),
+            )
+        });
+        // `/` starts a search. The same keypress also arrives as text and must not end up in the search field.
+        let slash = ui.input_mut(|i| {
+            let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Slash);
+            if hit {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "/"));
+            }
+            hit
+        });
+        if show_help {
+            self.help_open = true;
+        } else if repo_picker {
+            self.open_repo_picker();
+        } else if branch_picker {
+            self.open_branch_picker();
+        } else if reload {
+            self.reload();
+        } else if fetch {
+            self.start_remote_op(JobKind::Fetch);
+        } else if pull {
+            self.start_remote_op(JobKind::Pull);
+        } else if toggle_diff {
+            self.toggle_diff();
+        } else if slash {
+            self.start_search();
+        } else if let Some(forward) = step {
+            self.search_step(forward);
+        } else if esc {
+            let area = self.area();
+            if self.error.is_some() {
+                self.error = None;
+            } else if self.searches[area.index()].visible() {
+                self.searches[area.index()].clear();
+            } else if self.diff.is_some() {
+                self.toggle_diff();
+            }
+        }
+        // Tab / Shift+Tab move the focus graph -> files -> patch (and back) only while the diff area is open;
+        // they are consumed so egui does not use them to move widget focus. Shift+Tab is taken first because
+        // `consume_key` ignores an extra Shift.
+        if self.diff.is_some() {
+            let (back, forward) = ui.input_mut(|i| {
+                let back = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+                (back, !back && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            });
+            if back || forward {
+                self.focus = self.focus.cycle(forward);
+            }
+        }
+        let nav = NavKeys::read(ui.ctx());
+        match (&mut self.diff, self.focus) {
+            (Some(d), Focus::Files) => d.navigate_files(&nav),
+            (Some(d), Focus::Patch) => d.navigate_patch(&nav),
+            _ => self.view.navigate(&nav, self.commits.len()),
+        }
+        if nav.copy {
+            if let Some(c) = self.commits.get(self.view.selected()) {
+                let hash = c.id.clone();
+                self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
+                ui.ctx().copy_text(hash);
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.update(ui);
@@ -575,59 +761,12 @@ impl App {
             }
         } else if self.picker.is_some() {
             self.handle_picker();
+        } else if self.searches[self.area().index()].editing {
+            self.handle_search_keys(ui);
         } else {
-            let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff) = ui.input(|i| {
-                (
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::P),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::B),
-                    (i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::CTRL)) && i.key_pressed(egui::Key::R),
-                    i.key_pressed(egui::Key::Escape),
-                    i.modifiers.is_none() && i.key_pressed(egui::Key::F),
-                    i.modifiers.is_none() && i.key_pressed(egui::Key::P),
-                    // `?` needs Shift on most layouts, so modifiers are not checked here.
-                    i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
-                    i.modifiers.is_none() && i.key_pressed(egui::Key::D),
-                )
-            });
-            if show_help {
-                self.help_open = true;
-            } else if repo_picker {
-                self.open_repo_picker();
-            } else if branch_picker {
-                self.open_branch_picker();
-            } else if reload {
-                self.reload();
-            } else if fetch {
-                self.start_remote_op(JobKind::Fetch);
-            } else if pull {
-                self.start_remote_op(JobKind::Pull);
-            } else if toggle_diff {
-                self.toggle_diff();
-            } else if esc {
-                if self.error.is_some() {
-                    self.error = None;
-                } else if self.diff.is_some() {
-                    self.toggle_diff();
-                }
-            }
-            // Tab switches the focus only while the diff area is open; it is consumed so egui does not
-            // use it to move widget focus.
-            if self.diff.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
-                self.focus = if self.focus == Focus::Graph { Focus::Diff } else { Focus::Graph };
-            }
-            let nav = NavKeys::read(ui.ctx());
-            match (&mut self.diff, self.focus) {
-                (Some(d), Focus::Diff) => d.navigate(&nav),
-                _ => self.view.navigate(&nav, self.commits.len()),
-            }
-            if nav.copy {
-                if let Some(c) = self.commits.get(self.view.selected()) {
-                    let hash = c.id.clone();
-                    self.status = format!("Copied {}", &hash[..hash.len().min(12)]);
-                    ui.ctx().copy_text(hash);
-                }
-            }
+            self.handle_main_keys(ui);
         }
+        self.refresh_search();
         // Ctrl+P / Ctrl+B also work while the other picker is open.
         if self.picker.is_some() {
             let (repo_picker, branch_picker) = ui.input(|i| {
@@ -654,6 +793,25 @@ impl App {
             });
         });
 
+        let area = self.area();
+        if self.searches[area.index()].visible() {
+            let pos = self.area_position(area);
+            let (label, note) = match area {
+                Focus::Graph => (
+                    "Commits",
+                    Some(format!(
+                        "{} loaded commits searched{}",
+                        self.commits.len(),
+                        if self.has_more { " (more are not loaded yet)" } else { "" }
+                    )),
+                ),
+                Focus::Files => ("Files", None),
+                Focus::Patch => ("Patch", None),
+            };
+            egui::Panel::bottom("search")
+                .show(ui, |ui| search::show_bar(ui, label, &mut self.searches[area.index()], pos, note.as_deref()));
+        }
+
         if let Some(err) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -665,19 +823,24 @@ impl App {
 
         self.sync_diff();
         if let Some(d) = &mut self.diff {
+            // The graph keeps 5 rows by default (3 at the least) and the diff gets the rest.
             let avail = ui.available_height();
-            let focused = self.focus == Focus::Diff;
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+            let frame = 24.0;
+            let max = (avail - (row_h * 3.0 + frame)).max(120.0);
+            let default = (avail - (row_h * 5.0 + frame)).clamp(120.0_f32.min(max), max);
             let commit = self.commits.get(self.view.selected());
+            let (focus, files_hits, patch_hits) = (self.focus, self.searches[1].matches(), self.searches[2].matches());
             egui::Panel::bottom("diff")
                 .resizable(true)
-                .default_size(avail * 0.45)
+                .default_size(default)
                 .min_size(120.0_f32.min(avail * 0.5))
-                .max_size(avail * 0.7)
-                .show(ui, |ui| d.show(ui, commit, focused));
+                .max_size(max)
+                .show(ui, |ui| d.show(ui, commit, focus, files_hits, patch_hits));
         }
 
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            let out = self.view.show(ui, &self.commits, &self.rows, self.layout.max_lanes());
+            let out = self.view.show(ui, &self.commits, &self.rows, self.layout.max_lanes(), self.searches[0].matches());
             if self.diff.is_some() && self.focus == Focus::Graph {
                 // The focused pane has the stronger border; the diff area draws its own.
                 let r = ui.max_rect();
@@ -1243,7 +1406,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_moves_the_keys_between_the_graph_and_the_file_list() {
+    fn tab_cycles_through_graph_files_and_patch_and_each_area_gets_the_movement_keys() {
         let f = fixture();
         add_file_commits(&f);
         let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
@@ -1258,9 +1421,9 @@ mod tests {
         let commit = h.app.view.selected();
 
         h.press(Key::Tab, Modifiers::NONE);
-        assert_eq!(h.app.focus, Focus::Diff);
+        assert_eq!(h.app.focus, Focus::Files);
         h.press(Key::J, Modifiers::NONE);
-        assert_eq!(h.app.view.selected(), commit, "j with the diff focused does not move the commit");
+        assert_eq!(h.app.view.selected(), commit, "j in the file list does not move the commit");
         assert_eq!(diff_file(&h.app), "b.txt", "it chooses the next file");
         h.settle("patch of b.txt", diff_ready);
         h.press(Key::K, Modifiers::NONE);
@@ -1269,15 +1432,34 @@ mod tests {
         assert_eq!(diff_file(&h.app), "b.txt", "G jumps to the last file");
         h.press(Key::G, Modifiers::NONE);
         assert_eq!(diff_file(&h.app), "a.txt");
+        h.settle("patch of a.txt", diff_ready);
         h.press(Key::Y, Modifiers::NONE);
-        assert!(h.app.status.starts_with("Copied "), "y copies the commit hash whichever pane has the focus");
+        assert!(h.app.status.starts_with("Copied "), "y copies the commit hash whichever area has the focus");
 
         h.press(Key::Tab, Modifiers::NONE);
-        assert_eq!(h.app.focus, Focus::Graph);
+        assert_eq!(h.app.focus, Focus::Patch);
+        let cursor = |h: &Harness| h.app.diff.as_ref().unwrap().patch_cursor();
+        assert_eq!(cursor(&h), 0);
+        h.press(Key::J, Modifiers::NONE);
+        assert_eq!(cursor(&h), 1, "j in the patch moves the cursor line");
+        assert_eq!(diff_file(&h.app), "a.txt");
+        h.press(Key::G, Modifiers::SHIFT);
+        let last = h.app.diff.as_ref().unwrap().patch_len() - 1;
+        assert_eq!(cursor(&h), last);
+        h.press(Key::G, Modifiers::NONE);
+        assert_eq!(cursor(&h), 0);
+        h.press(Key::Space, Modifiers::NONE);
+        assert!(cursor(&h) > 0, "Space moves the cursor by a page");
+
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Graph, "Tab from the patch goes back to the graph");
         h.press(Key::K, Modifiers::NONE);
         assert_eq!(h.app.view.selected(), commit - 1, "back on the graph, k moves the commit");
 
-        h.press(Key::Tab, Modifiers::NONE);
+        h.press(Key::Tab, Modifiers::SHIFT);
+        assert_eq!(h.app.focus, Focus::Patch, "Shift+Tab goes the other way round");
+        h.press(Key::Tab, Modifiers::SHIFT);
+        assert_eq!(h.app.focus, Focus::Files);
         h.press(Key::Escape, Modifiers::NONE);
         assert!(h.app.diff.is_none() && h.app.focus == Focus::Graph, "closing resets the focus");
     }
@@ -1344,5 +1526,171 @@ mod tests {
             a.diff.as_ref().is_some_and(|d| a.commits.first().is_some_and(|c| c.id == d.commit()) && d.needs_files() == false)
         });
         assert!(h.app.diff.as_ref().unwrap().selected_file().is_none(), "the empty commit has no files");
+    }
+
+    fn searches(h: &Harness, area: Focus) -> &SearchState {
+        &h.app.searches[area.index()]
+    }
+
+    fn type_query(h: &mut Harness, text: &str) {
+        h.press_slash();
+        h.type_text(text);
+    }
+
+    #[test]
+    fn slash_searches_the_graph_without_a_diff_moves_to_a_match_and_keeps_the_text_out_of_commands() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 4);
+        assert_eq!(h.app.view.selected(), 0);
+        let want = h.app.commits.iter().position(|c| c.subject == "two files").unwrap();
+
+        h.press_slash();
+        assert!(searches(&h, Focus::Graph).editing);
+        assert_eq!(searches(&h, Focus::Graph).query, "", "the / itself is not typed into the field");
+        // While typing, command keys are text: `d` must not open the diff, `j` must not move.
+        h.type_text("two");
+        assert_eq!(searches(&h, Focus::Graph).query, "two");
+        assert_eq!(h.app.view.selected(), want, "moves to the first match as you type");
+        h.type_text("d");
+        assert!(h.app.diff.is_none(), "d while typing is a letter");
+        assert_eq!(searches(&h, Focus::Graph).query, "twod");
+        assert_eq!(searches(&h, Focus::Graph).summary(want), "No match");
+        h.press(Key::Backspace, Modifiers::NONE);
+        assert_eq!(searches(&h, Focus::Graph).matches(), &[want]);
+
+        h.press(Key::Enter, Modifiers::NONE);
+        assert!(!searches(&h, Focus::Graph).editing && searches(&h, Focus::Graph).visible(), "Enter keeps the search");
+        h.press(Key::D, Modifiers::NONE);
+        assert!(h.app.diff.is_some(), "after Enter the keys are commands again");
+        h.press(Key::D, Modifiers::NONE);
+
+        // Esc clears a kept search first; the origin is restored only by cancelling while typing.
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(!searches(&h, Focus::Graph).visible());
+        assert_eq!(h.app.view.selected(), want, "clearing does not move");
+    }
+
+    #[test]
+    fn esc_while_typing_goes_back_to_where_the_search_started_and_n_walks_the_matches() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 4);
+        let start = h.app.view.selected();
+        type_query(&mut h, "two");
+        assert_ne!(h.app.view.selected(), start);
+        h.press(Key::Escape, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), start, "Esc cancels and returns");
+        assert!(!searches(&h, Focus::Graph).visible());
+
+        // A letter that several subjects contain ("one file", "two files", "feat: ...", "base").
+        type_query(&mut h, "e");
+        let hits = searches(&h, Focus::Graph).matches().to_vec();
+        assert!(hits.len() >= 3, "{hits:?}");
+        h.press(Key::Enter, Modifiers::NONE);
+        let first = h.app.view.selected();
+        assert_eq!(first, hits[0], "from the origin the first match is taken");
+        h.press(Key::N, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), hits[1]);
+        h.press(Key::N, Modifiers::SHIFT);
+        assert_eq!(h.app.view.selected(), hits[0], "N goes back");
+        h.press(Key::N, Modifiers::SHIFT);
+        assert_eq!(h.app.view.selected(), *hits.last().unwrap(), "and wraps around");
+        h.press(Key::N, Modifiers::NONE);
+        assert_eq!(h.app.view.selected(), hits[0]);
+    }
+
+    #[test]
+    fn a_search_with_no_match_stays_where_it_started_and_smart_case_applies() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 4);
+        let start = h.app.view.selected();
+        type_query(&mut h, "zzzz");
+        assert!(searches(&h, Focus::Graph).matches().is_empty());
+        assert_eq!(h.app.view.selected(), start);
+        h.press(Key::Escape, Modifiers::NONE);
+
+        type_query(&mut h, "TWO");
+        assert!(searches(&h, Focus::Graph).matches().is_empty(), "an upper-case query is case-sensitive");
+        h.press(Key::Escape, Modifiers::NONE);
+        type_query(&mut h, "two");
+        assert_eq!(searches(&h, Focus::Graph).matches().len(), 1);
+        h.press(Key::Escape, Modifiers::NONE);
+        // Author and ref names are searched as well.
+        type_query(&mut h, "origin/feat");
+        assert_eq!(searches(&h, Focus::Graph).matches().len(), 1, "remote branch names match");
+    }
+
+    #[test]
+    fn each_area_has_its_own_search_and_closing_the_diff_drops_the_file_and_patch_searches() {
+        let f = fixture();
+        add_file_commits(&f);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 4);
+        select_subject(&mut h, "two files");
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff", diff_ready);
+
+        h.press(Key::Tab, Modifiers::NONE);
+        type_query(&mut h, "b.tx");
+        assert_eq!(searches(&h, Focus::Files).matches(), &[1]);
+        assert_eq!(diff_file(&h.app), "b.txt", "the file search moves the file selection");
+        h.press(Key::Escape, Modifiers::NONE);
+        assert_eq!(diff_file(&h.app), "a.txt", "cancelling goes back to the first file");
+        h.settle("patch of a.txt", diff_ready);
+
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Patch);
+        type_query(&mut h, "line");
+        assert_eq!(h.app.diff.as_ref().unwrap().patch_cursor(), 2, "the patch cursor goes to the matching line");
+        h.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(searches(&h, Focus::Patch).matches().len(), 1);
+
+        // The graph search is separate.
+        h.press(Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.focus, Focus::Graph);
+        assert!(!searches(&h, Focus::Graph).visible());
+
+        // Esc in the patch clears its search first, and only the next Esc closes the diff.
+        h.press(Key::Tab, Modifiers::SHIFT);
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(!searches(&h, Focus::Patch).visible() && h.app.diff.is_some());
+        type_query(&mut h, "line");
+        h.press(Key::Enter, Modifiers::NONE);
+        h.press(Key::D, Modifiers::NONE);
+        assert!(h.app.diff.is_none());
+        assert!(!searches(&h, Focus::Patch).visible() && !searches(&h, Focus::Files).visible(), "closing the diff drops them");
+    }
+
+    #[test]
+    fn the_search_bar_counts_the_loaded_commits_and_a_new_repository_starts_clean() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 2);
+        type_query(&mut h, "base");
+        h.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(searches(&h, Focus::Graph).matches().len(), 1);
+        h.app.open_repo(f.other.clone());
+        h.settle("other repository", |a| a.commits.iter().any(|c| c.subject == "日本語の件名"));
+        assert!(!searches(&h, Focus::Graph).visible(), "the search does not carry over to another repository");
+        // New data re-runs the search without moving the cursor.
+        type_query(&mut h, "日本");
+        assert_eq!(searches(&h, Focus::Graph).matches().len(), 1, "Japanese text is searched");
+    }
+
+    #[test]
+    fn slash_in_a_picker_still_goes_to_its_own_search_box() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 2);
+        h.press(Key::B, Modifiers::CTRL);
+        h.settle("branches listed", |a| picker_branches(a) >= 2);
+        h.press_slash();
+        assert_eq!(picker_of(&h.app).focus(), PickerFocus::Search);
+        assert!(!searches(&h, Focus::Graph).visible(), "the graph search did not start");
     }
 }

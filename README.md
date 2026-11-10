@@ -25,11 +25,17 @@ cargo build --release
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
 - Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` or `Space` / `b` (`Shift+Space` back) page, `Home` / `End` or `g` / `G` jump to the first / last loaded commit (the same keys work in the picker list),
   `y` copies the selected commit hash, `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
-- `d` opens the diff of the selected commit under the graph (`d` or `Esc` closes it). It shows the commit message, the changed
-  files (status, `+added -deleted`, renames as `old -> new`) and the patch of the selected file; for a merge commit the diff is against
-  its first parent. Nothing is loaded while it is closed. The focus starts on the graph: `j` / `k` change the commit and the diff follows.
-  `Tab` moves the focus to the diff: there `j` / `k` choose the file, `g` / `G` the first / last file, `Space` / `b` (or `PageDown` / `PageUp`) scroll the patch.
-  The border above the focused part is highlighted. Binary files show "Binary file", patches are cut at 5000 lines, long lines are cut at the window edge. The height can be changed by dragging the border.
+- `d` opens the diff of the selected commit under the graph (`d` or `Esc` closes it). The graph shrinks to about 5 rows (drag the border to change
+  the height). The diff shows the commit message, the changed files (status, `+added -deleted`, renames as `old -> new`) and the patch of the
+  selected file; for a merge commit the diff is against its first parent. Nothing is loaded while it is closed.
+  `Tab` / `Shift+Tab` move the focus graph -> files -> patch (and back); the focused area is outlined and the movement keys act on it:
+  in the graph `j` / `k` change the commit (the diff follows), in the file list they choose the file, in the patch they move the cursor line;
+  `g` / `G` jump to the first / last row and `Space` / `b` (or `PageDown` / `PageUp`) move by a page in each.
+  Binary files show "Binary file", patches are cut at 5000 lines, long lines are cut at the window edge.
+- `/` searches the focused area: the commit subject / author / hash / branch and tag names in the graph (only the commits loaded so far, the bar says how many),
+  the file paths in the file list, the lines of the patch. Matches are highlighted and the cursor moves to the first match as you type
+  (nothing is filtered, so the graph keeps its lines). `Enter` keeps the search and `n` / `N` jump to the next / previous match; `Esc` cancels while typing
+  (back to where you started) and clears a kept search. Lower-case words ignore case, a word with a capital letter does not. Each area has its own search.
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.

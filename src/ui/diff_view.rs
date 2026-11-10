@@ -1,11 +1,14 @@
 //! The diff area under the graph: commit info, the changed files, and the patch of the selected file.
-//! It only holds data and draws; `App` decides when to load what and which pane has the focus.
+//! It only holds data and draws; `App` decides when to load what, which area has the focus and what a search
+//! matches.
 
-use super::nav::NavKeys;
+use super::nav::{Focus, NavKeys};
+use super::search::Query;
 use super::theme;
 use crate::git::diff::CommitFiles;
 use crate::git::parse::{Commit, DiffKind, FileChange, FileDiff};
-use eframe::egui::{self, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, TextStyle, Vec2};
+use eframe::egui::{self, Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextStyle, Vec2};
+use std::hash::{Hash, Hasher};
 
 /// Rows of the file list shown before it scrolls.
 const FILE_ROWS: f32 = 8.0;
@@ -20,6 +23,8 @@ pub struct DiffView {
     selected: usize,
     /// The patch and the path it belongs to.
     diff: Option<(String, FileDiff)>,
+    /// Cursor line of the patch (an index into its lines, the "... truncated" row included).
+    cursor: usize,
     /// Why the files or the patch could not be loaded; cleared when the commit or the file changes.
     error: Option<String>,
     file_pending: Option<f32>,
@@ -29,6 +34,13 @@ pub struct DiffView {
     body_pending: Option<f32>,
     body_scroll_y: f32,
     body_viewport_h: f32,
+    body_pitch: f32,
+}
+
+fn stamp_of(parts: impl Hash) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parts.hash(&mut h);
+    h.finish()
 }
 
 impl DiffView {
@@ -62,6 +74,10 @@ impl DiffView {
         self.files.as_ref().and_then(|f| f.files.get(self.selected))
     }
 
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
     /// The file whose patch should be loaded now, if it is not loaded yet.
     pub fn needs_diff(&self) -> Option<&FileChange> {
         if self.error.is_some() {
@@ -77,6 +93,7 @@ impl DiffView {
     pub fn set_diff(&mut self, id: &str, path: &str, diff: FileDiff) {
         if id == self.commit && self.selected_file().is_some_and(|f| f.path == path) {
             self.diff = Some((path.to_string(), diff));
+            self.cursor = 0;
             self.body_pending = Some(0.0);
         }
     }
@@ -85,9 +102,12 @@ impl DiffView {
         self.error = Some(message);
     }
 
+    pub fn file_count(&self) -> usize {
+        self.files.as_ref().map_or(0, |f| f.files.len())
+    }
+
     pub fn select_file(&mut self, index: usize) {
-        let total = self.files.as_ref().map_or(0, |f| f.files.len());
-        let index = index.min(total.saturating_sub(1));
+        let index = index.min(self.file_count().saturating_sub(1));
         if index != self.selected {
             self.selected = index;
             self.error = None;
@@ -108,10 +128,44 @@ impl DiffView {
         }
     }
 
-    /// Applies the navigation keys while the diff has the focus: `j` / `k` choose the file, pages scroll
-    /// the patch, `g` / `G` jump in the file list.
-    pub fn navigate(&mut self, nav: &NavKeys) {
-        let total = self.files.as_ref().map_or(0, |f| f.files.len());
+    /// The patch of the selected file, if it has arrived.
+    fn patch(&self) -> Option<&FileDiff> {
+        match (&self.diff, self.selected_file()) {
+            (Some((path, diff)), Some(f)) if *path == f.path => Some(diff),
+            _ => None,
+        }
+    }
+
+    /// Rows of the patch area: the lines, plus one for the "... truncated" note.
+    pub fn patch_len(&self) -> usize {
+        self.patch().map_or(0, |d| d.lines.len() + usize::from(d.truncated))
+    }
+
+    pub fn patch_cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn set_patch_cursor(&mut self, index: usize) {
+        self.cursor = index.min(self.patch_len().saturating_sub(1));
+        self.scroll_cursor_into_view();
+    }
+
+    fn scroll_cursor_into_view(&mut self) {
+        if self.body_pitch <= 0.0 {
+            return;
+        }
+        let top = self.cursor as f32 * self.body_pitch;
+        let bottom = top + self.body_pitch;
+        if top < self.body_scroll_y {
+            self.body_pending = Some(top);
+        } else if bottom > self.body_scroll_y + self.body_viewport_h {
+            self.body_pending = Some(bottom - self.body_viewport_h);
+        }
+    }
+
+    /// File list keys: `j` / `k` choose the file, pages move by the visible rows, `g` / `G` jump.
+    pub fn navigate_files(&mut self, nav: &NavKeys) {
+        let total = self.file_count();
         if total == 0 {
             return;
         }
@@ -119,29 +173,68 @@ impl DiffView {
             self.select_file(0);
         } else if nav.last {
             self.select_file(total - 1);
-        } else if nav.lines != 0 {
-            self.select_file(self.selected.saturating_add_signed(nav.lines));
-        }
-        if nav.pages != 0 {
-            let step = (self.body_viewport_h * 0.9).max(1.0);
-            let y = self.body_scroll_y + nav.pages as f32 * step;
-            self.body_pending = Some(y.max(0.0));
+        } else {
+            let page = (FILE_ROWS as isize - 1).max(1);
+            let delta = nav.lines + nav.pages * page;
+            if delta != 0 {
+                self.select_file(self.selected.saturating_add_signed(delta));
+            }
         }
     }
 
-    /// Draws the area. `commit` is the selected commit (for the header); `focused` is whether the diff
-    /// has the keyboard focus.
-    pub fn show(&mut self, ui: &mut egui::Ui, commit: Option<&Commit>, focused: bool) {
+    /// Patch keys: `j` / `k` move the cursor line, pages move by the visible lines, `g` / `G` jump.
+    pub fn navigate_patch(&mut self, nav: &NavKeys) {
+        let total = self.patch_len();
+        if total == 0 {
+            return;
+        }
+        if nav.first {
+            self.set_patch_cursor(0);
+        } else if nav.last {
+            self.set_patch_cursor(total - 1);
+        } else {
+            let page = if self.body_pitch > 0.0 { ((self.body_viewport_h / self.body_pitch) as isize - 1).max(1) } else { 10 };
+            let delta = nav.lines + nav.pages * page;
+            if delta != 0 {
+                self.set_patch_cursor(self.cursor.saturating_add_signed(delta));
+            }
+        }
+    }
+
+    /// Indexes of the files whose path (or old path) matches.
+    pub fn file_matches(&self, q: &Query) -> Vec<usize> {
+        let Some(f) = &self.files else { return Vec::new() };
+        (0..f.files.len())
+            .filter(|&i| q.is_match(&f.files[i].path) || f.files[i].old_path.as_deref().is_some_and(|o| q.is_match(o)))
+            .collect()
+    }
+
+    /// Indexes of the patch lines that match.
+    pub fn patch_matches(&self, q: &Query) -> Vec<usize> {
+        let Some(d) = self.patch() else { return Vec::new() };
+        (0..d.lines.len()).filter(|&i| q.is_match(&d.lines[i].text)).collect()
+    }
+
+    /// Identifies the data a file search was computed from (it changes with the commit and the file list).
+    pub fn files_stamp(&self) -> u64 {
+        stamp_of((&self.commit, self.file_count()))
+    }
+
+    /// Identifies the data a patch search was computed from.
+    pub fn patch_stamp(&self) -> u64 {
+        stamp_of((&self.commit, self.selected_file().map(|f| f.path.as_str()), self.patch_len()))
+    }
+
+    /// Draws the area. `commit` is the selected commit (for the header); `focus` says which area has the
+    /// keyboard focus; `file_hits` / `patch_hits` are the (ascending) rows that match an active search.
+    pub fn show(&mut self, ui: &mut egui::Ui, commit: Option<&Commit>, focus: Focus, file_hits: &[usize], patch_hits: &[usize]) {
         // A panel is as tall as what is drawn in it, so fill the height it was given; otherwise the border
         // would jump whenever the content gets shorter (another commit, fewer files).
         ui.set_min_height(ui.available_height());
         let dark = ui.visuals().dark_mode;
         let accent = ui.visuals().selection.stroke.color;
-        let top = ui.max_rect().top();
-        let (left, right) = (ui.max_rect().left(), ui.max_rect().right());
-        // The focus is shown by the colour of the border above the area.
-        let border = if focused { Stroke::new(3.0, accent) } else { Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color) };
-        ui.painter().hline(left..=right, top, border);
+        let (left, right, top) = (ui.max_rect().left(), ui.max_rect().right(), ui.max_rect().top());
+        ui.painter().hline(left..=right, top, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
 
         if let Some(c) = commit {
             ui.horizontal(|ui| {
@@ -183,6 +276,7 @@ impl DiffView {
         let font: FontId = TextStyle::Monospace.resolve(ui.style());
         let row_h = ui.text_style_height(&TextStyle::Monospace) + 4.0;
         self.file_pitch = row_h;
+        let files_focused = focus == Focus::Files;
         let mut area = egui::ScrollArea::vertical().id_salt("diff_files").max_height(row_h * FILE_ROWS).auto_shrink([false, true]);
         if let Some(y) = self.file_pending.take() {
             area = area.vertical_scroll_offset(y);
@@ -198,27 +292,37 @@ impl DiffView {
                     clicked = Some(i);
                 }
                 if ui.is_rect_visible(rect) {
-                    paint_file_row(ui, rect, &files.files[i], i == selected, focused, &font, dark);
+                    let hit = file_hits.binary_search(&i).is_ok();
+                    paint_file_row(ui, rect, &files.files[i], i == selected, files_focused, hit, &font, dark);
                 }
             }
         });
         self.file_scroll_y = out.state.clamped_offset().y;
         self.file_viewport_h = out.inner_rect.height();
+        if files_focused {
+            ui.painter().rect_stroke(out.inner_rect.expand(1.0), 0.0, Stroke::new(2.0, accent), StrokeKind::Inside);
+        }
         if let Some(i) = clicked {
-            self.select_file(i);
+            // A clicked row is already visible, so no scrolling. (Assigns the fields directly: `files` is
+            // still borrowed from `self.files`.)
+            if i != self.selected {
+                self.selected = i;
+                self.error = None;
+            }
         }
 
         ui.separator();
 
         // Patch of the selected file.
-        let Some((path, diff)) = &self.diff else {
+        // (Not `self.patch()`: that would borrow all of `self`, and the scroll state is updated below.)
+        let patch = match (&self.diff, files.files.get(self.selected)) {
+            (Some((path, d)), Some(f)) if *path == f.path => Some(d),
+            _ => None,
+        };
+        let Some(diff) = patch else {
             ui.weak("Loading...");
             return;
         };
-        if self.selected_file().is_none_or(|f| f.path != *path) {
-            ui.weak("Loading...");
-            return;
-        }
         if diff.binary {
             ui.weak("Binary file");
             return;
@@ -229,18 +333,28 @@ impl DiffView {
         }
         let colors = theme::diff_colors(dark);
         let line_h = ui.text_style_height(&TextStyle::Monospace) + 2.0;
+        self.body_pitch = line_h;
+        let patch_focused = focus == Focus::Patch;
         let mut area = egui::ScrollArea::vertical().id_salt("diff_body").auto_shrink(false);
         if let Some(y) = self.body_pending.take() {
             area = area.vertical_scroll_offset(y);
         }
         let truncated = diff.truncated;
         let total = diff.lines.len() + usize::from(truncated);
+        let cursor = self.cursor;
+        let mut clicked_line = None;
         let out = area.show_rows(ui, line_h, total, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
             for i in range {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, line_h), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, line_h), Sense::click());
+                if resp.clicked() {
+                    clicked_line = Some(i);
+                }
                 let painter = ui.painter_at(rect);
+                if patch_hits.binary_search(&i).is_ok() {
+                    painter.rect_filled(rect, 0.0, theme::search_tint(dark));
+                }
                 let Some(line) = diff.lines.get(i) else {
                     painter.text(rect.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, "... truncated", font.clone(), colors.meta);
                     continue;
@@ -258,17 +372,31 @@ impl DiffView {
                     DiffKind::Meta => colors.meta,
                     DiffKind::Context => ui.visuals().text_color(),
                 };
+                if i == cursor {
+                    let bg = ui.visuals().selection.bg_fill;
+                    painter.rect_filled(rect, 0.0, if patch_focused { bg } else { bg.gamma_multiply(0.35) });
+                }
                 painter.text(rect.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, &line.text, font.clone(), color);
             }
         });
         self.body_scroll_y = out.state.clamped_offset().y;
         self.body_viewport_h = out.inner_rect.height();
+        if patch_focused {
+            ui.painter().rect_stroke(out.inner_rect.expand(1.0), 0.0, Stroke::new(2.0, accent), StrokeKind::Inside);
+        }
+        if let Some(i) = clicked_line {
+            self.cursor = i;
+        }
     }
 }
 
-fn paint_file_row(ui: &egui::Ui, rect: Rect, f: &FileChange, selected: bool, focused: bool, font: &FontId, dark: bool) {
+#[allow(clippy::too_many_arguments)]
+fn paint_file_row(ui: &egui::Ui, rect: Rect, f: &FileChange, selected: bool, focused: bool, hit: bool, font: &FontId, dark: bool) {
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
+    if hit {
+        painter.rect_filled(rect, 0.0, theme::search_tint(dark));
+    }
     if selected {
         let bg = if focused { visuals.selection.bg_fill } else { visuals.selection.bg_fill.gamma_multiply(0.35) };
         painter.rect_filled(rect, 0.0, bg);
@@ -308,7 +436,19 @@ mod tests {
     }
 
     fn diff() -> FileDiff {
-        FileDiff { lines: vec![DiffLine { kind: DiffKind::Add, text: "+x".into() }], binary: false, truncated: false }
+        diff_of(&["@@ -1 +1 @@", "+x"])
+    }
+
+    fn diff_of(lines: &[&str]) -> FileDiff {
+        FileDiff {
+            lines: lines.iter().map(|t| DiffLine { kind: DiffKind::Context, text: t.to_string() }).collect(),
+            binary: false,
+            truncated: false,
+        }
+    }
+
+    fn lines(n: isize) -> NavKeys {
+        NavKeys { lines: n, ..Default::default() }
     }
 
     #[test]
@@ -334,14 +474,14 @@ mod tests {
         v.reset("aaa");
         v.set_files("aaa", files(&["a", "b", "c"]));
         v.set_diff("aaa", "a", diff());
-        v.navigate(&NavKeys { lines: 1, ..Default::default() });
+        v.navigate_files(&lines(1));
         assert_eq!(v.selected_file().unwrap().path, "b");
         assert_eq!(v.needs_diff().unwrap().path, "b");
-        v.navigate(&NavKeys { last: true, ..Default::default() });
+        v.navigate_files(&NavKeys { last: true, ..Default::default() });
         assert_eq!(v.selected_file().unwrap().path, "c");
-        v.navigate(&NavKeys { lines: 5, ..Default::default() });
+        v.navigate_files(&lines(5));
         assert_eq!(v.selected_file().unwrap().path, "c", "stops at the end");
-        v.navigate(&NavKeys { first: true, ..Default::default() });
+        v.navigate_files(&NavKeys { first: true, ..Default::default() });
         assert_eq!(v.selected_file().unwrap().path, "a");
         v.reset("bbb");
         assert!(v.needs_files() && v.selected_file().is_none());
@@ -354,10 +494,52 @@ mod tests {
         v.set_files("aaa", files(&["a", "b"]));
         v.set_error("boom".into());
         assert!(v.needs_diff().is_none(), "no retry loop after a failure");
-        v.navigate(&NavKeys { lines: 1, ..Default::default() });
+        v.navigate_files(&lines(1));
         assert_eq!(v.needs_diff().unwrap().path, "b", "another file is tried");
         v.set_error("boom".into());
         v.reset("bbb");
         assert!(v.needs_files());
+    }
+
+    #[test]
+    fn the_patch_cursor_moves_by_lines_and_jumps_and_restarts_with_each_file() {
+        let mut v = DiffView::new();
+        v.reset("aaa");
+        v.set_files("aaa", files(&["a", "b"]));
+        v.set_diff("aaa", "a", diff_of(&["l0", "l1", "l2", "l3"]));
+        assert_eq!((v.patch_len(), v.patch_cursor()), (4, 0));
+        v.navigate_patch(&lines(1));
+        v.navigate_patch(&lines(1));
+        assert_eq!(v.patch_cursor(), 2);
+        v.navigate_patch(&lines(-9));
+        assert_eq!(v.patch_cursor(), 0, "stops at the first line");
+        v.navigate_patch(&NavKeys { last: true, ..Default::default() });
+        assert_eq!(v.patch_cursor(), 3);
+        v.navigate_patch(&lines(9));
+        assert_eq!(v.patch_cursor(), 3, "stops at the last line");
+        v.navigate_files(&lines(1));
+        v.set_diff("aaa", "b", diff_of(&["x", "y"]));
+        assert_eq!(v.patch_cursor(), 0, "a new file starts at the top");
+    }
+
+    #[test]
+    fn file_and_patch_searches_find_rows_and_change_stamp_with_the_data() {
+        let mut v = DiffView::new();
+        v.reset("aaa");
+        let mut cf = files(&["src/app.rs", "README.md", "src/ui/app_view.rs"]);
+        cf.files[1].old_path = Some("docs/Old.md".into());
+        v.set_files("aaa", cf);
+        let q = Query::new("app");
+        assert_eq!(v.file_matches(&q), vec![0, 2]);
+        assert_eq!(v.file_matches(&Query::new("old")), vec![1], "the old path of a rename counts, case-insensitively");
+        assert_eq!(v.file_matches(&Query::new("Old")), vec![1]);
+        assert_eq!(v.file_matches(&Query::new("OLD")), Vec::<usize>::new(), "an upper-case query is case-sensitive");
+        v.set_diff("aaa", "src/app.rs", diff_of(&["fn main()", "let App = 1;", "app()"]));
+        assert_eq!(v.patch_matches(&Query::new("app")), vec![1, 2]);
+        assert_eq!(v.patch_matches(&Query::new("App")), vec![1]);
+        let (fs, ps) = (v.files_stamp(), v.patch_stamp());
+        v.reset("bbb");
+        assert_ne!(v.files_stamp(), fs);
+        assert_ne!(v.patch_stamp(), ps);
     }
 }

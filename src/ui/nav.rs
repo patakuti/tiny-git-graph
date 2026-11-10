@@ -3,6 +3,29 @@
 
 use eframe::egui::{self, Key};
 
+/// The part of the window the movement keys (and `/`) act on. `Files` and `Patch` exist only while the diff
+/// area is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Graph,
+    Files,
+    Patch,
+}
+
+impl Focus {
+    pub const ALL: [Focus; 3] = [Focus::Graph, Focus::Files, Focus::Patch];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Next area in the order graph -> files -> patch, or the previous one.
+    pub fn cycle(self, forward: bool) -> Focus {
+        let i = (self.index() + if forward { 1 } else { Focus::ALL.len() - 1 }) % Focus::ALL.len();
+        Focus::ALL[i]
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NavKeys {
     /// Rows to move: `j` / `k` / arrows.
@@ -50,5 +73,20 @@ impl NavKeys {
             n.copy = i.key_pressed(Key::Y);
         });
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_cycles_through_the_three_areas_in_both_directions() {
+        assert_eq!(Focus::Graph.cycle(true), Focus::Files);
+        assert_eq!(Focus::Files.cycle(true), Focus::Patch);
+        assert_eq!(Focus::Patch.cycle(true), Focus::Graph);
+        assert_eq!(Focus::Graph.cycle(false), Focus::Patch);
+        assert_eq!(Focus::Patch.cycle(false), Focus::Files);
+        assert_eq!(Focus::Files.cycle(false), Focus::Graph);
     }
 }

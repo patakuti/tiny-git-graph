@@ -123,7 +123,8 @@ impl GraphView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, commits: &[Commit], rows: &[GraphRow], max_lanes: usize) -> ShowOutput {
+    /// `hits` are the (ascending) rows that match an active search; they get a highlighted background.
+    pub fn show(&mut self, ui: &mut egui::Ui, commits: &[Commit], rows: &[GraphRow], max_lanes: usize, hits: &[usize]) -> ShowOutput {
         let font: FontId = TextStyle::Body.resolve(ui.style());
         let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -148,7 +149,7 @@ impl GraphView {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, &font, lane_w, graph_w, date_w, self.max_graph_lanes);
+                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, hits.binary_search(&i).is_ok(), &font, lane_w, graph_w, date_w, self.max_graph_lanes);
             }
         });
         self.scroll_y = out.state.clamped_offset().y;
@@ -164,6 +165,7 @@ fn paint_row(
     commit: &Commit,
     row: &GraphRow,
     selected: bool,
+    matched: bool,
     font: &FontId,
     lane_w: f32,
     graph_w: f32,
@@ -173,6 +175,9 @@ fn paint_row(
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     let dark = visuals.dark_mode;
+    if matched {
+        painter.rect_filled(rect, 0.0, theme::search_tint(dark));
+    }
     if selected {
         painter.rect_filled(rect, 0.0, visuals.selection.bg_fill);
     } else if commit.is_head() {
