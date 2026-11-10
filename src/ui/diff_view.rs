@@ -300,7 +300,11 @@ impl DiffView {
         self.file_scroll_y = out.state.clamped_offset().y;
         self.file_viewport_h = out.inner_rect.height();
         if files_focused {
-            ui.painter().rect_stroke(out.inner_rect.expand(1.0), 0.0, Stroke::new(2.0, accent), StrokeKind::Inside);
+            // `inner_rect` is as tall as the `max_height` even when there are fewer rows (measured), so the
+            // outline is cut to the rows that are really there.
+            let height = out.inner_rect.height().min(row_h * files.files.len() as f32);
+            let list = Rect::from_min_size(out.inner_rect.min, Vec2::new(out.inner_rect.width(), height));
+            ui.painter().rect_stroke(list.expand(1.0), 0.0, Stroke::new(2.0, accent), StrokeKind::Inside);
         }
         if let Some(i) = clicked {
             // A clicked row is already visible, so no scrolling. (Assigns the fields directly: `files` is
