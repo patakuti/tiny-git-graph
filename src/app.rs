@@ -842,9 +842,9 @@ impl App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             let out = self.view.show(ui, &self.commits, &self.rows, self.layout.max_lanes(), self.searches[0].matches());
             if self.diff.is_some() && self.focus == Focus::Graph {
-                // The focused pane has the stronger border; the diff area draws its own.
-                let r = ui.max_rect();
-                ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(3.0, ui.visuals().selection.stroke.color));
+                // Outline the whole graph, like the focused areas of the diff.
+                let outline = egui::Stroke::new(2.0, ui.visuals().selection.stroke.color);
+                ui.painter().rect_stroke(ui.max_rect().expand(3.0), 0.0, outline, egui::StrokeKind::Inside);
             }
             let total = self.commits.len();
             if self.has_more && !self.loading && out.visible_end + PREFETCH_ROWS >= total {

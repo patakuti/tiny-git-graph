@@ -272,6 +272,11 @@ impl DiffView {
             return;
         }
 
+        // File list and patch rows are exactly their row height apart. This must be set on the outer `ui`:
+        // `show_rows` takes the spacing from it to size the content and to pick the rows to draw, so setting it
+        // only inside the closure left a gap under the file list and blank rows at the bottom of the patch.
+        ui.spacing_mut().item_spacing.y = 0.0;
+
         // File list.
         let font: FontId = TextStyle::Monospace.resolve(ui.style());
         let row_h = ui.text_style_height(&TextStyle::Monospace) + 4.0;
@@ -284,7 +289,6 @@ impl DiffView {
         let mut clicked = None;
         let selected = self.selected;
         let out = area.show_rows(ui, row_h, files.files.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
             for i in range {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
@@ -348,7 +352,6 @@ impl DiffView {
         let cursor = self.cursor;
         let mut clicked_line = None;
         let out = area.show_rows(ui, line_h, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
             for i in range {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, line_h), Sense::click());
@@ -545,5 +548,78 @@ mod tests {
         v.reset("bbb");
         assert_ne!(v.files_stamp(), fs);
         assert_ne!(v.patch_stamp(), ps);
+    }
+
+    /// Draws the view in a 800x600 window and returns the visible texts with their vertical centres.
+    fn painted(ctx: &egui::Context, v: &mut DiffView) -> Vec<(String, f32)> {
+        fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let y = t.pos.y + t.galley.size().y / 2.0;
+                    if clip.y_range().contains(y) {
+                        out.push((t.galley.text().to_string(), y));
+                    }
+                }
+                egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, clip, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        // The first frame only measures; scrolling asked for by a key shows up in the next.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| v.show(ui, None, Focus::Patch, &[], &[]));
+            out.textures_delta.clear();
+            texts.clear();
+            out.shapes.iter().for_each(|c| walk(&c.shape, c.clip_rect, &mut texts));
+        }
+        texts
+    }
+
+    fn long_view(file_count: usize) -> DiffView {
+        let mut v = DiffView::new();
+        v.reset("aaa");
+        let names: Vec<String> = (0..file_count).map(|i| format!("f{i}")).collect();
+        v.set_files("aaa", files(&names.iter().map(String::as_str).collect::<Vec<_>>()));
+        let lines: Vec<String> = (0..300).map(|i| format!("l{i}.")).collect();
+        v.set_diff("aaa", "f0", diff_of(&lines.iter().map(String::as_str).collect::<Vec<_>>()));
+        v
+    }
+
+    fn line_y(texts: &[(String, f32)], line: usize) -> Option<f32> {
+        texts.iter().find(|(t, _)| *t == format!("l{line}.")).map(|(_, y)| *y)
+    }
+
+    #[test]
+    fn the_patch_is_painted_down_to_the_bottom_and_the_cursor_stays_visible() {
+        let ctx = egui::Context::default();
+        let mut v = long_view(3);
+        let texts = painted(&ctx, &mut v);
+        let lowest = texts.iter().filter(|(t, _)| t.starts_with('l')).map(|(_, y)| *y).fold(0.0, f32::max);
+        assert!(lowest > 600.0 - 2.0 * v.body_pitch, "blank rows at the bottom: last line at {lowest}");
+        for cursor in [10, 25, 40, 150, 299] {
+            v.set_patch_cursor(cursor);
+            let texts = painted(&ctx, &mut v);
+            assert!(line_y(&texts, cursor).is_some_and(|y| y < 600.0), "the cursor line {cursor} is not visible");
+        }
+        let texts = painted(&ctx, &mut v);
+        assert!(line_y(&texts, 299).unwrap() > 600.0 - 2.0 * v.body_pitch, "no blank space after the last line");
+    }
+
+    #[test]
+    fn no_empty_row_between_the_file_list_and_the_patch() {
+        for count in [1, 4, 8, 20] {
+            let ctx = egui::Context::default();
+            let mut v = long_view(count);
+            let texts = painted(&ctx, &mut v);
+            let shown = count.min(FILE_ROWS as usize);
+            let last_file = texts.iter().find(|(t, _)| *t == format!("f{}", shown - 1)).unwrap().1;
+            let gap = line_y(&texts, 0).unwrap() - last_file;
+            // Half a file row, the separator and half a patch line.
+            assert!(gap < v.file_pitch / 2.0 + v.body_pitch / 2.0 + 12.0, "{count} files: gap {gap}");
+        }
     }
 }
