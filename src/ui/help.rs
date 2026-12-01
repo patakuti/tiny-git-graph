@@ -7,6 +7,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Ctrl+B", "Switch branch"),
     ("f", "Fetch all remotes (--prune)"),
     ("p", "Pull the current branch (fast-forward only)"),
+    ("Ctrl+C", "Cancel a running fetch / pull (not on Windows yet)"),
     ("r / Ctrl+R", "Reload the graph"),
     ("j / k, Down / Up", "Move the selection"),
     ("Space / b, PageDown / PageUp", "Move by a page (Shift+Space: back)"),

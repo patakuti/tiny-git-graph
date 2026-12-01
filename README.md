@@ -38,6 +38,8 @@ cargo build --release
   (back to where you started) and clears a kept search. Lower-case words ignore case, a word with a capital letter does not. Each area has its own search.
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
+  `Ctrl+C` cancels a running fetch / pull (e.g. when the network went silent): git and the ssh it started are stopped, the status bar says
+  "Fetch cancelled" and the graph reloads. There is no automatic timeout. Not available on Windows yet.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
   This includes ssh: on Linux git runs without a controlling terminal, so even when tgg is started from a shell,
   a key passphrase or an unknown host key is reported as an error instead of waiting for input there

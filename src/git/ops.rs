@@ -1,10 +1,10 @@
 //! Remote operations. Authentication is whatever git itself is configured to use.
 
-use super::{Git, GitError};
+use super::{CancelToken, Git, GitError};
 use std::path::Path;
 
-pub fn fetch(git: &dyn Git, repo: &Path) -> Result<String, GitError> {
-    git.run(repo, &["fetch", "--all", "--prune"])?;
+pub fn fetch(git: &dyn Git, repo: &Path, cancel: Option<&CancelToken>) -> Result<String, GitError> {
+    git.run_with(repo, &["fetch", "--all", "--prune"], cancel)?;
     Ok("Fetched all remotes".to_string())
 }
 
@@ -18,13 +18,13 @@ pub enum PullOutcome {
 
 /// Fast-forward only: when history has diverged git refuses and changes nothing.
 /// Does not set an upstream; a branch without one is left alone.
-pub fn pull(git: &dyn Git, repo: &Path) -> Result<PullOutcome, GitError> {
-    match git.run(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]) {
+pub fn pull(git: &dyn Git, repo: &Path, cancel: Option<&CancelToken>) -> Result<PullOutcome, GitError> {
+    match git.run_with(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], cancel) {
         Ok(_) => {}
         Err(GitError::Failed { .. }) => return Ok(PullOutcome::NoUpstream),
         Err(e) => return Err(e),
     }
-    let out = git.run(repo, &["pull", "--ff-only"])?;
+    let out = git.run_with(repo, &["pull", "--ff-only"], cancel)?;
     Ok(if String::from_utf8_lossy(&out).contains("Already up to date") {
         PullOutcome::UpToDate
     } else {
@@ -68,7 +68,7 @@ mod tests {
         commit(&r.peer, "from peer");
         git(&r.peer, &["push", "-q", "origin", "main"]);
         let before = head(&r.work);
-        fetch(&CliGit, &r.work).unwrap();
+        fetch(&CliGit, &r.work, None).unwrap();
         assert_eq!(head(&r.work), before, "fetch must not move the checked out branch");
         assert_ne!(git(&r.work, &["rev-parse", "origin/main"]).trim(), before);
     }
@@ -77,20 +77,20 @@ mod tests {
     fn fetch_prunes_deleted_remote_branches() {
         let r = remote();
         git(&r.peer, &["push", "-q", "origin", "main:refs/heads/topic"]);
-        fetch(&CliGit, &r.work).unwrap();
+        fetch(&CliGit, &r.work, None).unwrap();
         assert!(git(&r.work, &["branch", "-r"]).contains("origin/topic"));
         git(&r.peer, &["push", "-q", "origin", ":topic"]);
-        fetch(&CliGit, &r.work).unwrap();
+        fetch(&CliGit, &r.work, None).unwrap();
         assert!(!git(&r.work, &["branch", "-r"]).contains("origin/topic"));
     }
 
     #[test]
     fn pull_fast_forwards_and_reports_up_to_date() {
         let r = remote();
-        assert_eq!(pull(&CliGit, &r.work).unwrap(), PullOutcome::UpToDate);
+        assert_eq!(pull(&CliGit, &r.work, None).unwrap(), PullOutcome::UpToDate);
         commit(&r.peer, "from peer");
         git(&r.peer, &["push", "-q", "origin", "main"]);
-        assert_eq!(pull(&CliGit, &r.work).unwrap(), PullOutcome::FastForwarded);
+        assert_eq!(pull(&CliGit, &r.work, None).unwrap(), PullOutcome::FastForwarded);
         assert_eq!(head(&r.work), head(&r.peer));
     }
 
@@ -101,7 +101,7 @@ mod tests {
         git(&r.peer, &["push", "-q", "origin", "main"]);
         commit(&r.work, "local side");
         let before = head(&r.work);
-        match pull(&CliGit, &r.work) {
+        match pull(&CliGit, &r.work, None) {
             Err(GitError::Failed { stderr, .. }) => assert!(stderr.contains("fast-forward"), "{stderr}"),
             other => panic!("expected failure, got {other:?}"),
         }
@@ -114,7 +114,7 @@ mod tests {
     fn pull_is_not_attempted_on_detached_head() {
         let r = remote();
         git(&r.work, &["checkout", "-q", "--detach"]);
-        assert_eq!(pull(&CliGit, &r.work).unwrap(), PullOutcome::NoUpstream);
+        assert_eq!(pull(&CliGit, &r.work, None).unwrap(), PullOutcome::NoUpstream);
     }
 
     #[test]
@@ -124,7 +124,7 @@ mod tests {
         git(&r.peer, &["push", "-q", "origin", "main"]);
         git(&r.work, &["switch", "-q", "-c", "unpushed"]);
         let before = head(&r.work);
-        assert_eq!(pull(&CliGit, &r.work).unwrap(), PullOutcome::NoUpstream);
+        assert_eq!(pull(&CliGit, &r.work, None).unwrap(), PullOutcome::NoUpstream);
         assert_eq!(head(&r.work), before);
         assert!(CliGit.run(&r.work, &["rev-parse", "--abbrev-ref", "unpushed@{upstream}"]).is_err(), "no upstream may be configured");
     }
