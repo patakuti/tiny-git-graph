@@ -1,5 +1,6 @@
 //! Thin layer over the `git` command. All authentication is left to git itself.
 
+pub mod diff;
 pub mod log;
 pub mod ops;
 pub mod parse;

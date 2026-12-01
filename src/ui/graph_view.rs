@@ -1,11 +1,12 @@
 //! Commit list with graph lines, ref labels and keyboard selection.
 //! Rows are fixed-height and only the visible range is painted.
 
+use super::nav::NavKeys;
 use super::theme;
 use crate::git::parse::{Commit, RefLabel};
 use crate::graph::{GraphRow, Half};
 use eframe::egui::{
-    self, epaint::CubicBezierShape, Align2, Color32, FontId, Key, Pos2, Rect, Sense, Stroke, TextStyle, Vec2,
+    self, epaint::CubicBezierShape, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextStyle, Vec2,
 };
 
 const AUTHOR_WIDTH: f32 = 140.0;
@@ -105,69 +106,25 @@ impl GraphView {
         }
     }
 
-    /// Applies navigation keys and returns the hash to copy when `y` is pressed.
-    pub fn handle_keys(&mut self, ctx: &egui::Context, commits: &[Commit]) -> Option<String> {
-        let total = commits.len();
+    /// Moves the selection by the navigation keys (only called while the graph has the focus).
+    pub fn navigate(&mut self, nav: &NavKeys, total: usize) {
         if total == 0 {
-            return None;
+            return;
         }
-        let page = self.rows_per_page();
-        let (mut delta, mut copy) = (0isize, false);
-        let mut target = None;
-        ctx.input(|i| {
-            // Shortcuts with modifiers (Ctrl+P, ...) belong to the app, not to list navigation.
-            // Only Shift is allowed, for `G` and `Shift+Space`.
-            let shift = i.modifiers.matches_exact(egui::Modifiers::SHIFT);
-            if shift {
-                if i.key_pressed(Key::G) {
-                    target = Some(total - 1);
-                }
-                if i.key_pressed(Key::Space) {
-                    delta -= page as isize;
-                }
-                return;
+        if nav.first {
+            self.select(0, total);
+        } else if nav.last {
+            self.select(total - 1, total);
+        } else {
+            let delta = nav.lines + nav.pages * self.rows_per_page() as isize;
+            if delta != 0 {
+                self.select(self.selected.saturating_add_signed(delta), total);
             }
-            if !i.modifiers.is_none() {
-                return;
-            }
-            if i.key_pressed(Key::Space) {
-                delta += page as isize;
-            }
-            if i.key_pressed(Key::B) {
-                delta -= page as isize;
-            }
-            if i.key_pressed(Key::G) {
-                target = Some(0);
-            }
-            if i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::J) {
-                delta += 1;
-            }
-            if i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::K) {
-                delta -= 1;
-            }
-            if i.key_pressed(Key::PageDown) {
-                delta += page as isize;
-            }
-            if i.key_pressed(Key::PageUp) {
-                delta -= page as isize;
-            }
-            if i.key_pressed(Key::Home) {
-                target = Some(0);
-            }
-            if i.key_pressed(Key::End) {
-                target = Some(total - 1);
-            }
-            copy = i.key_pressed(Key::Y);
-        });
-        if let Some(t) = target {
-            self.select(t, total);
-        } else if delta != 0 {
-            self.select(self.selected.saturating_add_signed(delta), total);
         }
-        copy.then(|| commits[self.selected.min(total - 1)].id.clone())
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, commits: &[Commit], rows: &[GraphRow], max_lanes: usize) -> ShowOutput {
+    /// `hits` are the (ascending) rows that match an active search; they get a highlighted background.
+    pub fn show(&mut self, ui: &mut egui::Ui, commits: &[Commit], rows: &[GraphRow], max_lanes: usize, hits: &[usize]) -> ShowOutput {
         let font: FontId = TextStyle::Body.resolve(ui.style());
         let row_h = ui.text_style_height(&TextStyle::Body) + 6.0;
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -185,14 +142,14 @@ impl GraphView {
             visible_end = range.end;
             let width = ui.available_width();
             for i in range {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::CLICK);
                 if resp.clicked() {
                     self.selected = i;
                 }
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, &font, lane_w, graph_w, date_w, self.max_graph_lanes);
+                paint_row(ui, rect, &commits[i], &rows[i], i == self.selected, hits.binary_search(&i).is_ok(), &font, lane_w, graph_w, date_w, self.max_graph_lanes);
             }
         });
         self.scroll_y = out.state.clamped_offset().y;
@@ -208,6 +165,7 @@ fn paint_row(
     commit: &Commit,
     row: &GraphRow,
     selected: bool,
+    matched: bool,
     font: &FontId,
     lane_w: f32,
     graph_w: f32,
@@ -217,6 +175,9 @@ fn paint_row(
     let painter = ui.painter_at(rect);
     let visuals = ui.visuals();
     let dark = visuals.dark_mode;
+    if matched {
+        painter.rect_filled(rect, 0.0, theme::search_tint(dark));
+    }
     if selected {
         painter.rect_filled(rect, 0.0, visuals.selection.bg_fill);
     } else if commit.is_head() {

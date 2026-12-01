@@ -43,6 +43,51 @@ pub const LABEL_LOCAL: Color32 = Color32::from_rgb(0x3b, 0x8a, 0x4a);
 pub const LABEL_REMOTE: Color32 = Color32::from_rgb(0x3a, 0x6e, 0xb5);
 pub const LABEL_TAG: Color32 = Color32::from_rgb(0x9a, 0x80, 0x1f);
 
+/// Colors of the diff area: `(text, row background)` per line kind, and the status letter colors.
+pub struct DiffColors {
+    pub add: (Color32, Color32),
+    pub del: (Color32, Color32),
+    pub hunk: Color32,
+    pub meta: Color32,
+}
+
+pub fn diff_colors(dark: bool) -> DiffColors {
+    if dark {
+        DiffColors {
+            add: (Color32::from_rgb(0x98, 0xc3, 0x79), Color32::from_rgba_premultiplied(0x0c, 0x24, 0x0c, 0x30)),
+            del: (Color32::from_rgb(0xe0, 0x6c, 0x75), Color32::from_rgba_premultiplied(0x30, 0x0c, 0x10, 0x30)),
+            hunk: Color32::from_rgb(0x61, 0xaf, 0xef),
+            meta: Color32::from_rgb(0x8a, 0x8f, 0x98),
+        }
+    } else {
+        DiffColors {
+            add: (Color32::from_rgb(0x1e, 0x6e, 0x2a), Color32::from_rgba_premultiplied(0x10, 0x30, 0x10, 0x30)),
+            del: (Color32::from_rgb(0xb0, 0x24, 0x30), Color32::from_rgba_premultiplied(0x38, 0x10, 0x14, 0x30)),
+            hunk: Color32::from_rgb(0x1a, 0x5f, 0xb0),
+            meta: Color32::from_rgb(0x6a, 0x6f, 0x78),
+        }
+    }
+}
+
+/// Background of rows that match the active search.
+pub fn search_tint(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgba_premultiplied(0x50, 0x46, 0x00, 0x50)
+    } else {
+        Color32::from_rgba_premultiplied(0x60, 0x58, 0x00, 0x60)
+    }
+}
+
+pub fn status_color(letter: char, dark: bool) -> Color32 {
+    let c = diff_colors(dark);
+    match letter {
+        'A' | 'C' => c.add.0,
+        'D' => c.del.0,
+        'R' => lane_color(4, dark),
+        _ => lane_color(3, dark),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
