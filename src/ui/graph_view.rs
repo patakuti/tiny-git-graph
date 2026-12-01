@@ -142,7 +142,7 @@ impl GraphView {
             visible_end = range.end;
             let width = ui.available_width();
             for i in range {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::CLICK);
                 if resp.clicked() {
                     self.selected = i;
                 }

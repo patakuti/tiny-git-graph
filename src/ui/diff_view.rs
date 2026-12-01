@@ -291,7 +291,7 @@ impl DiffView {
         let out = area.show_rows(ui, row_h, files.files.len(), |ui, range| {
             let width = ui.available_width();
             for i in range {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::CLICK);
                 if resp.clicked() {
                     clicked = Some(i);
                 }
@@ -354,7 +354,7 @@ impl DiffView {
         let out = area.show_rows(ui, line_h, total, |ui, range| {
             let width = ui.available_width();
             for i in range {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, line_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, line_h), Sense::CLICK);
                 if resp.clicked() {
                     clicked_line = Some(i);
                 }

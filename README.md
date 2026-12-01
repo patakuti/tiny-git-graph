@@ -47,6 +47,8 @@ cargo build --release
   graph are listed first, marked with a bullet.
 - Choosing a remote branch without a local counterpart creates a tracking branch. If git refuses the switch
   (e.g. conflicting local changes), its message is shown; `Esc` dismisses it. tgg never stashes.
+- Limitation: Japanese (IME) input does not work in the search boxes (`/` and the pickers). On Windows keys arrive before the conversion is
+  confirmed; on Linux the input method cannot be switched on.
 - The window must have focus to receive keys.
 - `TGG_TIMING=1` prints the time until the first frame to stderr.
 - If the window cannot be created (for example no usable OpenGL) or the program panics, the message is appended to `error.log` next to `state.toml`; the Windows build has no console to show it. In a VirtualBox guest, `egui_glow requires opengl 2.0+` means 3D acceleration is off: enable it in the VM settings and install the Guest Additions.

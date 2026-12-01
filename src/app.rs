@@ -650,6 +650,13 @@ impl App {
 impl App {
     /// Keys of the main screen (no picker, help or search bar has the keyboard).
     fn handle_main_keys(&mut self, ui: &mut egui::Ui) {
+        // The app tracks which area has the keyboard itself. egui's own widget focus must stay empty: it moves
+        // on every `Tab`, and a focused widget (row, resize handle) would also react to `Space` and the arrows.
+        ui.ctx().memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff, step) = ui.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::P),
@@ -1692,5 +1699,40 @@ mod tests {
         h.press_slash();
         assert_eq!(picker_of(&h.app).focus(), PickerFocus::Search);
         assert!(!searches(&h, Focus::Graph).visible(), "the graph search did not start");
+    }
+
+    /// `Tab` also moves egui's own widget focus, and a focused widget treats `Space` as a click. No row may
+    /// take that focus, or paging the patch jumps to whichever file row got it.
+    #[test]
+    fn space_pages_the_focused_area_however_often_tab_was_pressed() {
+        let f = fixture();
+        for i in 0..6 {
+            let text: String = (0..200).map(|n| format!("{i}-{n}\n")).collect();
+            std::fs::write(f.work.join(format!("m{i}.txt")), text).unwrap();
+        }
+        git(&f.work, &["add", "."]);
+        git(&f.work, &["commit", "-q", "-m", "many files"]);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| a.commits.len() >= 3);
+        select_subject(&mut h, "many files");
+        h.press(Key::D, Modifiers::NONE);
+        h.settle("diff", diff_ready);
+        let commit = h.app.view.selected();
+
+        // Go round the areas many times, so egui's focus visits every focusable widget.
+        for round in 0..40 {
+            h.press(Key::Tab, Modifiers::NONE);
+            if h.app.focus != Focus::Patch {
+                continue;
+            }
+            h.settle("patch", diff_ready);
+            let before = h.app.diff.as_ref().unwrap().patch_cursor();
+            h.press(Key::Space, Modifiers::NONE);
+            assert_eq!(diff_file(&h.app), "m0.txt", "round {round}: Space in the patch moved the file selection");
+            assert_eq!(h.app.view.selected(), commit, "round {round}: Space in the patch moved the commit");
+            assert!(h.app.diff.as_ref().unwrap().patch_cursor() > before, "round {round}: Space did not page");
+            h.press(Key::G, Modifiers::NONE);
+        }
+        assert_eq!(h.ctx.memory(|m| m.focused()), None, "no widget holds egui's focus on the main screen");
     }
 }
