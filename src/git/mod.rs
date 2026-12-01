@@ -57,7 +57,19 @@ impl GitError {
     /// The message for the user, with a next step when credentials are the problem.
     pub fn user_message(&self) -> String {
         if self.is_auth() {
-            format!("{self}\nAuthenticate once in a terminal (e.g. run `git fetch` there), then try again.")
+            let stderr = match self {
+                GitError::Failed { stderr, .. } => stderr.to_lowercase(),
+                _ => String::new(),
+            };
+            if stderr.contains("permission denied (publickey") || stderr.contains("host key verification failed") {
+                // tgg runs git without a terminal, so ssh cannot ask; an agent or known_hosts entry must exist.
+                format!(
+                    "{self}\nssh could not authenticate. Load a passphrase-protected key into ssh-agent (`ssh-add`), \
+                     or connect once with ssh in a terminal to accept an unknown host key, then try again."
+                )
+            } else {
+                format!("{self}\nAuthenticate once in a terminal (e.g. run `git fetch` there), then try again.")
+            }
         } else {
             self.to_string()
         }
@@ -182,6 +194,10 @@ mod tests {
         assert!(!GitError::NotFound.is_auth());
         let msg = failed("terminal prompts disabled").user_message();
         assert!(msg.contains("Authenticate once in a terminal"), "{msg}");
+        for ssh in ["git@github.com: Permission denied (publickey).", "Host key verification failed."] {
+            let msg = failed(ssh).user_message();
+            assert!(msg.contains("ssh-add") && !msg.contains("Authenticate once"), "{msg}");
+        }
         assert!(!failed("fatal: nope").user_message().contains("Authenticate"));
     }
 

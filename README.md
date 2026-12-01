@@ -41,7 +41,7 @@ cargo build --release
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
   This includes ssh: on Linux git runs without a controlling terminal, so even when tgg is started from a shell,
   a key passphrase or an unknown host key is reported as an error instead of waiting for input there
-  (load the key with `ssh-add`, or connect once in a terminal to accept the host key). Your git and ssh settings are
+  (load the key with `ssh-add`, or connect once in a terminal to accept the host key; the error message says so). Your git and ssh settings are
   not overridden. As a consequence `Ctrl+C` in that shell does not stop a git command that is still running.
 - `?` (or `F1`) shows the key list.
 - `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches; a remote branch that is the upstream of a local one is not listed, since both switch to the local branch).

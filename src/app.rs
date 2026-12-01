@@ -821,10 +821,8 @@ impl App {
 
         if let Some(err) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                    ui.weak("(Esc to dismiss)");
-                });
+                ui.weak("(Esc to dismiss)");
+                ui.colored_label(ui.visuals().error_fg_color, err);
             });
         }
 
