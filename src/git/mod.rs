@@ -88,6 +88,8 @@ impl Git for CliGit {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(unix)]
+        detach_from_terminal(&mut cmd);
         let out = cmd.output().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 GitError::NotFound
@@ -103,6 +105,22 @@ impl Git for CliGit {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             })
         }
+    }
+}
+
+/// Starts the child in a new session, which has no controlling terminal. ssh opens `/dev/tty` for
+/// passphrase and host key prompts regardless of stdin; started from a shell, git would wait there
+/// forever. Without a terminal ssh fails at once (or uses the user's askpass program).
+#[cfg(unix)]
+fn detach_from_terminal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs between fork and exec, where only async-signal-safe calls are allowed;
+    // it calls `setsid` and reads errno, and does not allocate.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        });
     }
 }
 
@@ -165,6 +183,21 @@ mod tests {
         let msg = failed("terminal prompts disabled").user_message();
         assert!(msg.contains("Authenticate once in a terminal"), "{msg}");
         assert!(!failed("fatal: nope").user_message().contains("Authenticate"));
+    }
+
+    /// Without a controlling terminal ssh cannot sit at a passphrase or host key prompt.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_runs_in_its_own_session_without_a_terminal() {
+        let d = init_repo();
+        // The alias runs in a shell started by git; its stat is "pid (comm) state ppid pgrp session tty_nr ...".
+        let out = CliGit.run(d.path(), &["-c", "alias.stat=!cat /proc/$$/stat", "stat"]).unwrap();
+        let stat = String::from_utf8_lossy(&out);
+        let fields: Vec<&str> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        let own = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let own_session = own.rsplit_once(')').unwrap().1.split_whitespace().nth(3).unwrap();
+        assert_ne!(fields[3], own_session, "git shares the caller's session: {stat}");
+        assert_eq!(fields[4], "0", "git has a controlling terminal: {stat}");
     }
 
     #[test]
