@@ -9,7 +9,7 @@ Git operations are delegated to the `git` command, so authentication uses your e
 ## Status
 
 Commit graph (lanes, merges, ref labels), diff of the selected commit, fuzzy repository and branch switchers,
-fetch, fast-forward pull and push, dark / light theme. Verified on Ubuntu and Windows.
+fetch, fast-forward pull and push, branch / working tree state (`s`), dark / light theme. Verified on Ubuntu and Windows.
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -48,6 +48,11 @@ cargo build --release
   a key passphrase or an unknown host key is reported as an error instead of waiting for input there
   (load the key with `ssh-add`, or connect once in a terminal to accept the host key; the error message says so). Your git and ssh settings are
   not overridden. As a consequence `Ctrl+C` in that shell does not stop a git command that is still running.
+- `s` shows the state of the current branch and working tree in a small overlay (read-only; `s` or `Esc` closes it, other keys are ignored meanwhile):
+  the branch (or `detached HEAD`), its upstream (`none` / `gone: ...` when there is none or it was deleted on the remote),
+  how far it is `ahead` / `behind` the upstream (`up to date` when both are 0), and the working tree (`clean`, or the number of changed tracked files,
+  untracked files and conflicts, in a warning color). It is read when you press `s`, so it is never older than that, even after commits made in a terminal.
+  It does not lock the index (`--no-optional-locks`), so it does not get in the way of git commands you run elsewhere. Nothing is read until you ask.
 - `?` (or `F1`) shows the key list.
 - `Ctrl+P` opens the repository picker, `Ctrl+B` the branch picker (local and remote branches; a remote branch that is the upstream of a local one is not listed, since both switch to the local branch).
   The cursor starts in the list: `j` / `k` (or `Up` / `Down`) move, `/` or `Tab` go to the search box.

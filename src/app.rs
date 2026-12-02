@@ -2,6 +2,7 @@ use crate::config::{self, Config, Dirs, Theme};
 use crate::git::parse::{Commit, RefLabel};
 use crate::git::{CancelToken, GitError};
 use crate::git::refs::{Branch, BranchKind};
+use crate::git::status::{Upstream, WorkStatus};
 use crate::graph::{GraphRow, Layout};
 use crate::job::{Job, JobKind, JobOutput, JobRunner};
 use crate::repos::{self, Cache};
@@ -11,6 +12,7 @@ use crate::ui::graph_view::GraphView;
 use crate::ui::help;
 use crate::ui::nav::{Focus, NavKeys};
 use crate::ui::search::{self, Query, SearchState};
+use crate::ui::status_popup::{self, Content};
 use crate::ui::picker::{Picker, PickerEvent, PickerItem};
 #[cfg(test)]
 use crate::ui::picker::PickerFocus;
@@ -55,6 +57,8 @@ pub struct App {
     op: Option<String>,
     /// Stops the running fetch / pull / push (Ctrl+C).
     cancel: Option<CancelToken>,
+    /// The `s` overlay; None while it is closed.
+    status_view: Option<StatusView>,
     /// (branch, remote) of a push waiting for the user to agree to set an upstream.
     pending_push: Option<(String, String)>,
     picker: Option<ActivePicker>,
@@ -80,6 +84,42 @@ pub struct App {
 }
 
 /// Whether a commit matches a search: subject, author, hash or the name of a branch / tag on it.
+/// The `s` overlay: loading, the state read when it was opened, or why that failed.
+enum StatusView {
+    Loading,
+    Ready(WorkStatus),
+    Failed(String),
+}
+
+/// Rows of the `s` overlay (label, text). Plain ASCII on purpose: no glyphs that a font might lack.
+fn status_rows(s: &WorkStatus) -> Vec<(&'static str, String)> {
+    let (upstream, sync) = match &s.upstream {
+        Upstream::None => ("none".to_string(), "-".to_string()),
+        Upstream::Gone(name) => (format!("gone: {name}"), "-".to_string()),
+        Upstream::Tracking { name, ahead: 0, behind: 0 } => (name.clone(), "up to date".to_string()),
+        Upstream::Tracking { name, ahead, behind } => {
+            let parts: Vec<String> = [(*ahead, "ahead"), (*behind, "behind")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+            (name.clone(), parts.join(", "))
+        }
+    };
+    let work = if s.is_clean() {
+        "clean".to_string()
+    } else {
+        let parts: Vec<String> = [(s.changed, "changed"), (s.untracked, "untracked"), (s.conflicted, "conflicted")]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, w)| format!("{n} {w}"))
+            .collect();
+        parts.join(", ")
+    };
+    vec![
+        ("Branch", s.branch.clone().unwrap_or_else(|| "detached HEAD".to_string())),
+        ("Upstream", upstream),
+        ("Sync", sync),
+        ("Working tree", work),
+    ]
+}
+
 fn remote_op_label(kind: JobKind) -> &'static str {
     match kind {
         JobKind::Fetch => "Fetch",
@@ -140,6 +180,7 @@ impl App {
             picker: None,
             help_open: false,
             pending_push: None,
+            status_view: None,
             diff: None,
             focus: Focus::Graph,
             searches: Default::default(),
@@ -247,6 +288,7 @@ impl App {
         self.error = None;
         self.op = None;
         self.pending_push = None;
+        self.status_view = None;
         if let Some(d) = &mut self.diff {
             d.reset("");
         }
@@ -274,6 +316,13 @@ impl App {
         self.reselect = self.commits.get(self.view.selected()).map(|c| c.id.clone());
         self.error = None;
         self.request_page(0, true);
+    }
+
+    /// `s`: opens the overlay and reads the state now, so it is never older than the key press.
+    fn open_status(&mut self) {
+        let Some(repo) = self.repo.clone() else { return };
+        self.status_view = Some(StatusView::Loading);
+        self.runner.spawn(Some(self.generation), Job::LoadStatus { repo });
     }
 
     fn request_page(&mut self, offset: usize, reset: bool) {
@@ -554,6 +603,12 @@ impl App {
                         d.set_diff(&id, &path, diff);
                     }
                 }
+                Ok(JobOutput::Status(s)) => {
+                    // Dropped if the overlay was closed meanwhile.
+                    if self.status_view.is_some() {
+                        self.status_view = Some(StatusView::Ready(s));
+                    }
+                }
                 Ok(JobOutput::GitVersion(v)) => self.status = v,
                 Ok(JobOutput::Repos(found)) => {
                     self.scanning = false;
@@ -637,6 +692,11 @@ impl App {
                         }
                     }
                     JobKind::Scan => self.scanning = false,
+                    JobKind::Status => {
+                        if self.status_view.is_some() {
+                            self.status_view = Some(StatusView::Failed(e.to_string()));
+                        }
+                    }
                     JobKind::Branches => {
                         if let Some(p) = &mut self.picker {
                             p.picker.set_note(Some(format!("Could not list branches: {e}")));
@@ -720,7 +780,7 @@ impl App {
         if cancel {
             self.cancel_remote_op();
         }
-        let (repo_picker, branch_picker, reload, esc, fetch, pull, push, show_help, toggle_diff, step) = ui.input(|i| {
+        let (repo_picker, branch_picker, reload, esc, fetch, pull, push, status, show_help, toggle_diff, step) = ui.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::B),
@@ -729,6 +789,7 @@ impl App {
                 i.modifiers.is_none() && i.key_pressed(egui::Key::F),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::P),
                 i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::P),
+                i.modifiers.is_none() && i.key_pressed(egui::Key::S),
                 // `?` needs Shift on most layouts, so modifiers are not checked here.
                 i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::D),
@@ -758,6 +819,8 @@ impl App {
             self.start_remote_op(JobKind::Pull, false);
         } else if push {
             self.start_remote_op(JobKind::Push, false);
+        } else if status {
+            self.open_status();
         } else if toggle_diff {
             self.toggle_diff();
         } else if slash {
@@ -831,6 +894,17 @@ impl App {
                 self.help_open = false;
             } else {
                 help::show(ui.ctx());
+            }
+        } else if let Some(view) = &self.status_view {
+            let close = ui.input(|i| i.key_pressed(egui::Key::Escape) || (i.modifiers.is_none() && i.key_pressed(egui::Key::S)));
+            if close {
+                self.status_view = None;
+            } else {
+                match view {
+                    StatusView::Loading => status_popup::show(ui.ctx(), Content::Loading),
+                    StatusView::Failed(why) => status_popup::show(ui.ctx(), Content::Failed(why)),
+                    StatusView::Ready(s) => status_popup::show(ui.ctx(), Content::Rows { rows: &status_rows(s), dirty: !s.is_clean() }),
+                }
             }
         } else if self.pending_push.is_some() {
             self.handle_push_confirm(ui);
@@ -1362,6 +1436,96 @@ mod tests {
         h.settle("push failed", |a| a.op.is_none() && a.status == "Push failed");
         assert!(h.app.error.is_some());
         assert_eq!(remote_main(&f), theirs);
+    }
+
+    fn ready(a: &App) -> Option<WorkStatus> {
+        match &a.status_view {
+            Some(StatusView::Ready(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn s_opens_the_overlay_with_the_state_read_at_that_moment_and_esc_or_s_closes_it() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        assert!(h.app.status_view.is_none(), "nothing is read until asked");
+
+        h.press(Key::S, Modifiers::NONE);
+        assert!(matches!(h.app.status_view, Some(StatusView::Loading)));
+        h.settle("state read", |a| ready(a).is_some());
+        let s = ready(&h.app).unwrap();
+        assert_eq!(s.branch.as_deref(), Some("main"));
+        assert!(s.is_clean());
+        h.press(Key::S, Modifiers::NONE);
+        assert!(h.app.status_view.is_none());
+
+        // Changes made elsewhere show up without a reload, because it is read again on each `s`.
+        std::fs::write(f.work.join("scratch.txt"), "x").unwrap();
+        commit(&f.work, "local");
+        h.press(Key::S, Modifiers::NONE);
+        h.settle("state read again", |a| {
+            ready(a).is_some_and(|s| s.untracked == 1 && s.upstream == Upstream::Tracking { name: "origin/main".into(), ahead: 1, behind: 0 })
+        });
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.status_view.is_none());
+    }
+
+    #[test]
+    fn other_keys_do_nothing_while_the_status_overlay_is_open() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::S, Modifiers::NONE);
+        h.settle("state read", |a| ready(a).is_some());
+        h.press(Key::F, Modifiers::NONE);
+        h.press(Key::P, Modifiers::SHIFT);
+        h.press(Key::P, Modifiers::CTRL);
+        assert!(h.app.op.is_none() && h.app.picker.is_none() && h.app.pending_push.is_none());
+        assert!(h.app.status_view.is_some());
+    }
+
+    #[test]
+    fn a_result_that_arrives_after_the_overlay_was_closed_is_dropped() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::S, Modifiers::NONE);
+        h.press(Key::Escape, Modifiers::NONE);
+        std::thread::sleep(Duration::from_millis(300));
+        h.frame(vec![]);
+        assert!(h.app.status_view.is_none(), "a late result must not reopen it");
+    }
+
+    #[test]
+    fn switching_repository_closes_the_status_overlay() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        h.press(Key::S, Modifiers::NONE);
+        h.settle("state read", |a| ready(a).is_some());
+        h.app.open_repo(f.other.clone());
+        assert!(h.app.status_view.is_none());
+    }
+
+    #[test]
+    fn status_rows_read_as_a_table() {
+        let s = |branch: Option<&str>, upstream, changed, untracked, conflicted| WorkStatus {
+            branch: branch.map(String::from),
+            upstream,
+            changed,
+            untracked,
+            conflicted,
+        };
+        let t = |ahead, behind| Upstream::Tracking { name: "origin/main".into(), ahead, behind };
+        let rows = |s: &WorkStatus| status_rows(s).into_iter().map(|(_, v)| v).collect::<Vec<_>>();
+        assert_eq!(rows(&s(Some("main"), t(0, 0), 0, 0, 0)), ["main", "origin/main", "up to date", "clean"]);
+        assert_eq!(rows(&s(Some("main"), t(2, 1), 3, 2, 0)), ["main", "origin/main", "2 ahead, 1 behind", "3 changed, 2 untracked"]);
+        assert_eq!(rows(&s(Some("main"), t(0, 4), 0, 0, 0))[2], "4 behind");
+        assert_eq!(rows(&s(Some("x"), Upstream::None, 0, 0, 1)), ["x", "none", "-", "1 conflicted"]);
+        assert_eq!(rows(&s(Some("x"), Upstream::Gone("origin/x".into()), 0, 0, 0))[1], "gone: origin/x");
+        assert_eq!(rows(&s(None, Upstream::None, 0, 1, 0)), ["detached HEAD", "none", "-", "1 untracked"]);
     }
 
     #[test]
