@@ -14,6 +14,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Space / b, PageDown / PageUp", "Move by a page (Shift+Space: back)"),
     ("g / G, Home / End", "First / last loaded commit"),
     ("y", "Copy the selected commit hash"),
+    ("Shift+Y", "Copy the branch name on the selected commit (asks if there are several)"),
     ("d", "Show / hide the diff of the selected commit"),
     ("With the diff open: Tab / Shift+Tab", "Focus: graph -> files -> patch (Shift+Tab: back)"),
     ("Files focused: j / k, g / G, Space / b", "Choose the file / first or last / a page"),
