@@ -53,8 +53,10 @@ pub struct App {
     loading: bool,
     /// A repository-changing operation in progress (only one at a time).
     op: Option<String>,
-    /// Stops the running fetch / pull (Ctrl+C).
+    /// Stops the running fetch / pull / push (Ctrl+C).
     cancel: Option<CancelToken>,
+    /// (branch, remote) of a push waiting for the user to agree to set an upstream.
+    pending_push: Option<(String, String)>,
     picker: Option<ActivePicker>,
     help_open: bool,
     /// The diff area under the graph; None while it is closed (nothing is loaded then).
@@ -78,6 +80,14 @@ pub struct App {
 }
 
 /// Whether a commit matches a search: subject, author, hash or the name of a branch / tag on it.
+fn remote_op_label(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Fetch => "Fetch",
+        JobKind::Push => "Push",
+        _ => "Pull",
+    }
+}
+
 fn commit_matches(c: &Commit, q: &Query) -> bool {
     q.is_match(&c.subject)
         || q.is_match(&c.author)
@@ -129,6 +139,7 @@ impl App {
             cancel: None,
             picker: None,
             help_open: false,
+            pending_push: None,
             diff: None,
             focus: Focus::Graph,
             searches: Default::default(),
@@ -235,6 +246,7 @@ impl App {
         self.has_more = false;
         self.error = None;
         self.op = None;
+        self.pending_push = None;
         if let Some(d) = &mut self.diff {
             d.reset("");
         }
@@ -306,8 +318,9 @@ impl App {
         self.runner.spawn(Some(self.generation), Job::LoadBranches { repo, commit });
     }
 
-    /// Starts fetch or pull on the current repository. Only one repository-changing operation runs at a time.
-    fn start_remote_op(&mut self, kind: JobKind) {
+    /// Starts fetch, pull or push on the current repository. Only one repository-changing operation runs at a time.
+    /// `confirmed` is only meaningful for push: the user agreed to set an upstream.
+    fn start_remote_op(&mut self, kind: JobKind, confirmed: bool) {
         let Some(repo) = self.repo.clone() else { return };
         if self.is_busy() {
             return;
@@ -315,6 +328,7 @@ impl App {
         let cancel = CancelToken::new();
         let (name, status, job) = match kind {
             JobKind::Fetch => ("fetch", "Fetching...", Job::Fetch { repo, cancel: cancel.clone() }),
+            JobKind::Push => ("push", "Pushing...", Job::Push { repo, confirmed, cancel: cancel.clone() }),
             _ => ("pull", "Pulling...", Job::Pull { repo, cancel: cancel.clone() }),
         };
         self.status = if CancelToken::SUPPORTED { format!("{status} (Ctrl+C to cancel)") } else { status.to_string() };
@@ -323,14 +337,26 @@ impl App {
         self.runner.spawn(Some(self.generation), job);
     }
 
-    /// Ctrl+C: stops the running fetch / pull. The job then ends with `Cancelled`.
+    /// Ctrl+C: stops the running fetch / pull / push. The job then ends with `Cancelled`.
     fn cancel_remote_op(&mut self) {
-        if !CancelToken::SUPPORTED || !matches!(self.op.as_deref(), Some("fetch" | "pull")) {
+        if !CancelToken::SUPPORTED || !matches!(self.op.as_deref(), Some("fetch" | "pull" | "push")) {
             return;
         }
         if let Some(c) = &self.cancel {
             c.cancel();
             self.status = "Cancelling...".to_string();
+        }
+    }
+
+    /// While a push waits for consent to set an upstream, only Enter and Esc do anything.
+    fn handle_push_confirm(&mut self, ui: &mut egui::Ui) {
+        let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if enter {
+            self.pending_push = None;
+            self.start_remote_op(JobKind::Push, true);
+        } else if esc {
+            self.pending_push = None;
+            self.status = "Push not started".to_string();
         }
     }
 
@@ -557,7 +583,11 @@ impl App {
                     }
                 }
                 Ok(JobOutput::OpDone(summary)) => {
-                    let what = if self.op.as_deref() == Some("fetch") { "Fetch" } else { "Pull" };
+                    let what = match self.op.as_deref() {
+                        Some("fetch") => "Fetch",
+                        Some("push") => "Push",
+                        _ => "Pull",
+                    };
                     self.op = None;
                     self.status = format!("{what}: {summary}");
                     self.reload();
@@ -567,25 +597,27 @@ impl App {
                     self.op = None;
                     self.status = why;
                 }
+                Ok(JobOutput::PushNeedsUpstream { branch, remote }) => {
+                    // Nothing ran yet; wait for Enter / Esc in `handle_push_confirm`.
+                    self.op = None;
+                    self.status = String::new();
+                    self.pending_push = Some((branch, remote));
+                }
                 Ok(JobOutput::Switched(name)) => {
                     self.op = None;
                     self.status = format!("Switched to {name}");
                     self.reload();
                 }
                 Err(e) => match res.kind {
-                    JobKind::Fetch | JobKind::Pull if matches!(e, GitError::Cancelled) => {
+                    JobKind::Fetch | JobKind::Pull | JobKind::Push if matches!(e, GitError::Cancelled) => {
                         // Asked for by the user: not an error, but the repository may have changed.
-                        let what = if res.kind == JobKind::Fetch { "Fetch" } else { "Pull" };
+                        let what = remote_op_label(res.kind);
                         self.op = None;
                         self.status = format!("{what} cancelled");
                         self.reload();
                     }
-                    JobKind::Checkout | JobKind::Fetch | JobKind::Pull => {
-                        let what = match res.kind {
-                            JobKind::Checkout => "Checkout",
-                            JobKind::Fetch => "Fetch",
-                            _ => "Pull",
-                        };
+                    JobKind::Checkout | JobKind::Fetch | JobKind::Pull | JobKind::Push => {
+                        let what = if res.kind == JobKind::Checkout { "Checkout" } else { remote_op_label(res.kind) };
                         self.op = None;
                         self.status = format!("{what} failed");
                         // Reload first: it clears the error, which is set right after.
@@ -688,7 +720,7 @@ impl App {
         if cancel {
             self.cancel_remote_op();
         }
-        let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff, step) = ui.input(|i| {
+        let (repo_picker, branch_picker, reload, esc, fetch, pull, push, show_help, toggle_diff, step) = ui.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::B),
@@ -696,6 +728,7 @@ impl App {
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::F),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::P),
+                i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::P),
                 // `?` needs Shift on most layouts, so modifiers are not checked here.
                 i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::D),
@@ -720,9 +753,11 @@ impl App {
         } else if reload {
             self.reload();
         } else if fetch {
-            self.start_remote_op(JobKind::Fetch);
+            self.start_remote_op(JobKind::Fetch, false);
         } else if pull {
-            self.start_remote_op(JobKind::Pull);
+            self.start_remote_op(JobKind::Pull, false);
+        } else if push {
+            self.start_remote_op(JobKind::Push, false);
         } else if toggle_diff {
             self.toggle_diff();
         } else if slash {
@@ -797,6 +832,8 @@ impl App {
             } else {
                 help::show(ui.ctx());
             }
+        } else if self.pending_push.is_some() {
+            self.handle_push_confirm(ui);
         } else if self.picker.is_some() {
             self.handle_picker();
         } else if self.searches[self.area().index()].editing {
@@ -848,6 +885,13 @@ impl App {
             };
             egui::Panel::bottom("search")
                 .show(ui, |ui| search::show_bar(ui, label, &mut self.searches[area.index()], pos, note.as_deref()));
+        }
+
+        if let Some((branch, remote)) = &self.pending_push {
+            egui::Panel::bottom("push_confirm").show(ui, |ui| {
+                ui.label(format!("Push '{branch}' to '{remote}' and set it as upstream?"));
+                ui.weak("Enter: push    Esc: cancel");
+            });
         }
 
         if let Some(err) = self.error.clone() {
@@ -1248,6 +1292,76 @@ mod tests {
 
         h.press(Key::Escape, Modifiers::NONE);
         assert!(h.app.error.is_none());
+    }
+
+    fn remote_main(f: &Fixture) -> String {
+        git(&f.work, &["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn shift_p_pushes_the_current_branch_and_plain_p_does_not() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        commit(&f.work, "to push");
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("reloaded", |a| has_subject(a, "to push"));
+
+        h.press(Key::P, Modifiers::SHIFT);
+        h.settle("push finished", |a| a.op.is_none() && a.status.starts_with("Push:"));
+        assert_eq!(remote_main(&f), git(&f.work, &["rev-parse", "HEAD"]).trim());
+        assert!(h.app.error.is_none());
+        // Nothing left to send.
+        h.press(Key::P, Modifiers::SHIFT);
+        h.settle("push skipped", |a| a.op.is_none() && a.status.starts_with("Already up to date"));
+    }
+
+    #[test]
+    fn push_without_upstream_waits_for_enter_and_esc_starts_nothing() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        git(&f.work, &["switch", "-q", "-c", "topic"]);
+        commit(&f.work, "on topic");
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("reloaded", |a| has_subject(a, "on topic"));
+
+        h.press(Key::P, Modifiers::SHIFT);
+        h.settle("confirmation asked", |a| a.pending_push.is_some());
+        assert_eq!(h.app.pending_push, Some(("topic".to_string(), "origin".to_string())));
+        assert!(git(&f.work, &["ls-remote", "origin", "refs/heads/topic"]).trim().is_empty());
+        // Other keys are ignored while the question is open.
+        h.press(Key::F, Modifiers::NONE);
+        assert!(h.app.op.is_none());
+
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.pending_push.is_none());
+        assert_eq!(h.app.status, "Push not started");
+        assert!(git(&f.work, &["ls-remote", "origin", "refs/heads/topic"]).trim().is_empty());
+
+        h.press(Key::P, Modifiers::SHIFT);
+        h.settle("confirmation asked again", |a| a.pending_push.is_some());
+        h.press(Key::Enter, Modifiers::NONE);
+        h.settle("push finished", |a| a.op.is_none() && a.pending_push.is_none() && a.status.starts_with("Push:"));
+        assert!(!git(&f.work, &["ls-remote", "origin", "refs/heads/topic"]).trim().is_empty());
+        assert_eq!(git(&f.work, &["rev-parse", "--abbrev-ref", "topic@{upstream}"]).trim(), "origin/topic");
+    }
+
+    #[test]
+    fn a_rejected_push_shows_git_error_and_leaves_the_remote_alone() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        peer_pushes(&f, "remote side");
+        let theirs = remote_main(&f);
+        commit(&f.work, "local side");
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("reloaded", |a| has_subject(a, "local side"));
+
+        h.press(Key::P, Modifiers::SHIFT);
+        h.settle("push failed", |a| a.op.is_none() && a.status == "Push failed");
+        assert!(h.app.error.is_some());
+        assert_eq!(remote_main(&f), theirs);
     }
 
     #[test]
