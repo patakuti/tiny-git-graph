@@ -2,14 +2,14 @@
 
 A lightweight, keyboard-driven desktop Git client written in Rust.
 It shows a commit graph similar to the VS Code "Git Graph" extension and focuses on
-switching repositories and branches, plus fetch / pull.
+switching repositories and branches, plus fetch / pull / push.
 
 Git operations are delegated to the `git` command, so authentication uses your existing git configuration.
 
 ## Status
 
 Commit graph (lanes, merges, ref labels), diff of the selected commit, fuzzy repository and branch switchers,
-fetch and fast-forward pull, dark / light theme. Verified on Ubuntu and Windows.
+fetch, fast-forward pull and push, dark / light theme. Verified on Ubuntu and Windows.
 Commits are loaded 500 at a time and the next page is fetched while scrolling.
 
 ## Build and run
@@ -38,7 +38,10 @@ cargo build --release
   (back to where you started) and clears a kept search. Lower-case words ignore case, a word with a capital letter does not. Each area has its own search.
 - `f` fetches (`git fetch --all --prune`), `p` pulls the current branch (`git pull --ff-only`: nothing is merged or rebased;
   if history has diverged git refuses and the message is shown; a branch without an upstream, e.g. not pushed yet, is not pulled and tgg says so). The graph reloads afterwards.
-  `Ctrl+C` cancels a running fetch / pull (e.g. when the network went silent): git and the ssh it started are stopped, the status bar says
+  `Shift+P` pushes the current branch (`git push`). If it has no upstream, tgg asks first ("Push 'x' to 'origin' and set it as upstream?";
+  `Enter` pushes with `git push -u`, `Esc` does nothing); the remote is `origin`, or the only remote. Nothing to send, a detached HEAD, or no usable remote
+  is only reported in the status bar. tgg never forces: if the remote has moved on, git's rejection is shown (pull, then push again).
+  `Ctrl+C` cancels a running fetch / pull / push (e.g. when the network went silent): git and the ssh it started are stopped, the status bar says
   "Fetch cancelled" and the graph reloads. There is no automatic timeout. Not available on Windows yet.
   If credentials are needed, authenticate once in a terminal; tgg never prompts or stores passwords.
   This includes ssh: on Linux git runs without a controlling terminal, so even when tgg is started from a shell,

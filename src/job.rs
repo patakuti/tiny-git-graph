@@ -2,7 +2,7 @@
 
 use crate::git::diff::{self, CommitFiles};
 use crate::git::log::{load_page, Page};
-use crate::git::ops::{self, PullOutcome};
+use crate::git::ops::{self, PullOutcome, PushOutcome};
 use crate::git::parse::{FileChange, FileDiff};
 use crate::git::refs::{checkout, list_branches, Branch};
 use crate::git::{CancelToken, CliGit, Git, GitError};
@@ -25,6 +25,8 @@ pub enum Job {
     /// `cancel` stops the running git command (Ctrl+C).
     Fetch { repo: PathBuf, cancel: CancelToken },
     Pull { repo: PathBuf, cancel: CancelToken },
+    /// `confirmed`: the user agreed to set the upstream (see `ops::push`).
+    Push { repo: PathBuf, confirmed: bool, cancel: CancelToken },
     ScanRepos { roots: Vec<PathBuf>, extra: Vec<PathBuf>, depth: usize },
     CheckGit,
 }
@@ -39,6 +41,7 @@ pub enum JobKind {
     Checkout,
     Fetch,
     Pull,
+    Push,
     Scan,
     Git,
 }
@@ -53,6 +56,7 @@ impl Job {
             Job::Checkout { .. } => JobKind::Checkout,
             Job::Fetch { .. } => JobKind::Fetch,
             Job::Pull { .. } => JobKind::Pull,
+            Job::Push { .. } => JobKind::Push,
             Job::ScanRepos { .. } => JobKind::Scan,
             Job::CheckGit => JobKind::Git,
         }
@@ -71,6 +75,8 @@ pub enum JobOutput {
     OpDone(String),
     /// A remote operation was deliberately not run; the text says why.
     OpSkipped(String),
+    /// Push needs the user's consent to set an upstream; nothing was run.
+    PushNeedsUpstream { branch: String, remote: String },
     Repos(Vec<PathBuf>),
     GitVersion(String),
 }
@@ -131,6 +137,12 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
             PullOutcome::NoUpstream => JobOutput::OpSkipped(
                 "Pull unavailable: the current branch has no upstream (not pushed yet, or HEAD is detached)".to_string(),
             ),
+        }),
+        Job::Push { repo, confirmed, cancel } => ops::push(git, &repo, confirmed, Some(&cancel)).map(|o| match o {
+            PushOutcome::Pushed(s) => JobOutput::OpDone(s),
+            PushOutcome::UpToDate => JobOutput::OpSkipped("Already up to date (nothing to push)".to_string()),
+            PushOutcome::NeedsUpstream { branch, remote } => JobOutput::PushNeedsUpstream { branch, remote },
+            PushOutcome::Unavailable(why) => JobOutput::OpSkipped(why),
         }),
         Job::ScanRepos { roots, extra, depth } => Ok(JobOutput::Repos(repos::discover(&roots, &extra, depth))),
         Job::CheckGit => {
