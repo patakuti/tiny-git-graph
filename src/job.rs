@@ -5,6 +5,7 @@ use crate::git::log::{load_page, Page};
 use crate::git::ops::{self, PullOutcome, PushOutcome};
 use crate::git::parse::{FileChange, FileDiff};
 use crate::git::refs::{checkout, list_branches, Branch};
+use crate::git::status::{self, WorkStatus};
 use crate::git::{CancelToken, CliGit, Git, GitError};
 use crate::repos;
 use eframe::egui;
@@ -27,6 +28,8 @@ pub enum Job {
     Pull { repo: PathBuf, cancel: CancelToken },
     /// `confirmed`: the user agreed to set the upstream (see `ops::push`).
     Push { repo: PathBuf, confirmed: bool, cancel: CancelToken },
+    /// Branch and working tree state for the status bar.
+    LoadStatus { repo: PathBuf },
     ScanRepos { roots: Vec<PathBuf>, extra: Vec<PathBuf>, depth: usize },
     CheckGit,
 }
@@ -42,6 +45,7 @@ pub enum JobKind {
     Fetch,
     Pull,
     Push,
+    Status,
     Scan,
     Git,
 }
@@ -57,6 +61,7 @@ impl Job {
             Job::Fetch { .. } => JobKind::Fetch,
             Job::Pull { .. } => JobKind::Pull,
             Job::Push { .. } => JobKind::Push,
+            Job::LoadStatus { .. } => JobKind::Status,
             Job::ScanRepos { .. } => JobKind::Scan,
             Job::CheckGit => JobKind::Git,
         }
@@ -77,6 +82,7 @@ pub enum JobOutput {
     OpSkipped(String),
     /// Push needs the user's consent to set an upstream; nothing was run.
     PushNeedsUpstream { branch: String, remote: String },
+    Status(WorkStatus),
     Repos(Vec<PathBuf>),
     GitVersion(String),
 }
@@ -144,6 +150,7 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
             PushOutcome::NeedsUpstream { branch, remote } => JobOutput::PushNeedsUpstream { branch, remote },
             PushOutcome::Unavailable(why) => JobOutput::OpSkipped(why),
         }),
+        Job::LoadStatus { repo } => status::load_status(git, &repo).map(JobOutput::Status),
         Job::ScanRepos { roots, extra, depth } => Ok(JobOutput::Repos(repos::discover(&roots, &extra, depth))),
         Job::CheckGit => {
             let out = git.run(std::path::Path::new("."), &["--version"])?;

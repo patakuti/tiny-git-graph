@@ -20,6 +20,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Patch focused: j / k, g / G, Space / b", "Move the cursor line / first or last / a page"),
     ("/", "Search the focused area (graph, files or patch); Enter keeps it, Esc cancels"),
     ("n / N", "Next / previous search match (Esc clears the search)"),
+    ("s", "Show the state of the branch and working tree (ahead / behind, changes)"),
     ("?", "Show / hide this list"),
     ("Esc", "Dismiss an error, or close the diff or a panel"),
     ("In a picker: j / k", "Move the cursor (cursor starts in the list)"),

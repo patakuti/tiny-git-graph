@@ -3,6 +3,7 @@
 pub mod diff;
 pub mod log;
 pub mod ops;
+pub mod status;
 pub mod parse;
 pub mod refs;
 
