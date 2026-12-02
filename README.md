@@ -24,7 +24,7 @@ cargo build --release
 - The path may be anywhere inside a repository; the nearest ancestor containing `.git` is used.
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
 - Keys: `j` / `k` / `Down` / `Up` move the selection, `PageUp` / `PageDown` or `Space` / `b` (`Shift+Space` back) page, `Home` / `End` or `g` / `G` jump to the first / last loaded commit (the same keys work in the picker list),
-  `y` copies the selected commit hash, `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
+  `y` copies the selected commit hash, `Shift+Y` the name of the branch on it (local and remote branches, shown as `origin/x` for remote ones; with several a small list asks which, `Enter` copies, `Esc` cancels; tags are not included; "No branch on this commit" when there is none), `r` or `Ctrl+R` reloads the history (e.g. after another tool switched branches). Clicking a row also selects it.
 - `d` opens the diff of the selected commit under the graph (`d` or `Esc` closes it). The graph shrinks to about 5 rows (drag the border to change
   the height). The diff shows the commit message, the changed files (status, `+added -deleted`, renames as `old -> new`) and the patch of the
   selected file; for a merge commit the diff is against its first parent. Nothing is loaded while it is closed.

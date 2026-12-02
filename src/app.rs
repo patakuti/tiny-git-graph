@@ -26,6 +26,8 @@ const PREFETCH_ROWS: usize = 100;
 enum PickerKind {
     Repo(Vec<PathBuf>),
     Branch(Vec<Branch>),
+    /// Names offered by `Shift+Y` when the selected commit carries several branches.
+    CopyBranch(Vec<String>),
 }
 
 struct ActivePicker {
@@ -118,6 +120,25 @@ fn status_rows(s: &WorkStatus) -> Vec<(&'static str, String)> {
         ("Sync", sync),
         ("Working tree", work),
     ]
+}
+
+/// A branch name on a commit; `remote` for `origin/x`.
+#[derive(Debug, PartialEq, Eq)]
+struct BranchName {
+    name: String,
+    remote: bool,
+}
+
+/// Branches on `commit`, local ones first. HEAD and tags are not branches (`origin/HEAD` is already left out by the parser).
+fn branch_names(commit: &Commit) -> Vec<BranchName> {
+    let pick = |remote: bool| {
+        commit.refs.iter().filter_map(move |r| match r {
+            RefLabel::LocalBranch(n) if !remote => Some(BranchName { name: n.clone(), remote }),
+            RefLabel::RemoteBranch(n) if remote => Some(BranchName { name: n.clone(), remote }),
+            _ => None,
+        })
+    };
+    pick(false).chain(pick(true)).collect()
 }
 
 fn remote_op_label(kind: JobKind) -> &'static str {
@@ -316,6 +337,37 @@ impl App {
         self.reselect = self.commits.get(self.view.selected()).map(|c| c.id.clone());
         self.error = None;
         self.request_page(0, true);
+    }
+
+    fn copy_branch_name(&mut self, name: &str) {
+        self.ctx.copy_text(name.to_string());
+        self.status = format!("Copied: {name}");
+    }
+
+    /// `Shift+Y`: copies the name of the branch on the selected commit; with several, asks which.
+    fn start_copy_branch(&mut self) {
+        let Some(commit) = self.commits.get(self.view.selected()) else { return };
+        let mut names = branch_names(commit);
+        match names.len() {
+            0 => self.status = "No branch on this commit".to_string(),
+            1 => {
+                let only = names.remove(0);
+                self.copy_branch_name(&only.name);
+            }
+            _ => {
+                let items = names
+                    .iter()
+                    .map(|n| PickerItem {
+                        text: n.name.clone(),
+                        badge: Some(if n.remote { "remote" } else { "local" }),
+                        marked: false,
+                        priority: false,
+                    })
+                    .collect();
+                let picker = Picker::new("Copy branch name", items, false);
+                self.picker = Some(ActivePicker { kind: PickerKind::CopyBranch(names.into_iter().map(|n| n.name).collect()), picker });
+            }
+        }
     }
 
     /// `s`: opens the overlay and reads the state now, so it is never older than the key press.
@@ -747,6 +799,11 @@ impl App {
                             }
                         }
                     }
+                    PickerKind::CopyBranch(names) => {
+                        if let Some(name) = names.get(i) {
+                            self.copy_branch_name(name);
+                        }
+                    }
                     PickerKind::Branch(branches) => {
                         if let Some(b) = branches.get(i).cloned() {
                             let locals = branches
@@ -780,7 +837,7 @@ impl App {
         if cancel {
             self.cancel_remote_op();
         }
-        let (repo_picker, branch_picker, reload, esc, fetch, pull, push, status, show_help, toggle_diff, step) = ui.input(|i| {
+        let (repo_picker, branch_picker, reload, esc, fetch, pull, push, status, copy_branch, show_help, toggle_diff, step) = ui.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::P),
                 i.modifiers.ctrl && i.key_pressed(egui::Key::B),
@@ -790,6 +847,7 @@ impl App {
                 i.modifiers.is_none() && i.key_pressed(egui::Key::P),
                 i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::P),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::S),
+                i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::Y),
                 // `?` needs Shift on most layouts, so modifiers are not checked here.
                 i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::F1),
                 i.modifiers.is_none() && i.key_pressed(egui::Key::D),
@@ -821,6 +879,8 @@ impl App {
             self.start_remote_op(JobKind::Push, false);
         } else if status {
             self.open_status();
+        } else if copy_branch {
+            self.start_copy_branch();
         } else if toggle_diff {
             self.toggle_diff();
         } else if slash {
@@ -1056,13 +1116,15 @@ mod tests {
     struct Harness {
         ctx: egui::Context,
         app: App,
+        /// Everything the app asked the clipboard to hold, oldest first.
+        copied: Vec<String>,
     }
 
     impl Harness {
         fn new(dirs: &Dirs, arg: Option<PathBuf>) -> Self {
             let ctx = egui::Context::default();
             let app = App::new(ctx.clone(), Some(dirs.clone()), arg, Instant::now());
-            let mut h = Self { ctx, app };
+            let mut h = Self { ctx, app, copied: Vec::new() };
             h.frame(vec![]);
             h
         }
@@ -1077,6 +1139,11 @@ mod tests {
             let mut out = self.ctx.run_ui(input, |ui| app.update(ui));
             // Nothing paints in tests; egui panics if pending texture uploads are dropped unhandled.
             out.textures_delta.clear();
+            for c in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = c {
+                    self.copied.push(t.clone());
+                }
+            }
         }
 
         /// Runs frames until `cond` holds (background jobs finish between frames).
@@ -1526,6 +1593,77 @@ mod tests {
         assert_eq!(rows(&s(Some("x"), Upstream::None, 0, 0, 1)), ["x", "none", "-", "1 conflicted"]);
         assert_eq!(rows(&s(Some("x"), Upstream::Gone("origin/x".into()), 0, 0, 0))[1], "gone: origin/x");
         assert_eq!(rows(&s(None, Upstream::None, 0, 1, 0)), ["detached HEAD", "none", "-", "1 untracked"]);
+    }
+
+    fn branch_commit(refs: Vec<RefLabel>) -> Commit {
+        Commit { id: "a".repeat(40), parents: vec![], refs, author: String::new(), date: String::new(), subject: String::new() }
+    }
+
+    #[test]
+    fn branch_names_lists_local_first_and_leaves_out_head_and_tags() {
+        let c = branch_commit(vec![
+            RefLabel::Head,
+            RefLabel::Tag("v1".into()),
+            RefLabel::RemoteBranch("origin/main".into()),
+            RefLabel::LocalBranch("main".into()),
+            RefLabel::LocalBranch("topic".into()),
+        ]);
+        let got: Vec<(String, bool)> = branch_names(&c).into_iter().map(|b| (b.name, b.remote)).collect();
+        assert_eq!(got, [("main".into(), false), ("topic".into(), false), ("origin/main".into(), true)]);
+        assert!(branch_names(&branch_commit(vec![RefLabel::Head, RefLabel::Tag("v1".into())])).is_empty());
+    }
+
+    #[test]
+    fn shift_y_copies_a_single_branch_name_at_once_and_does_not_copy_the_hash() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        select_subject(&mut h, "feat: add f.txt"); // only origin/feat/x points here
+        h.press(Key::Y, Modifiers::SHIFT);
+        assert_eq!(h.copied, ["origin/feat/x"]);
+        assert_eq!(h.app.status, "Copied: origin/feat/x");
+        assert!(h.app.picker.is_none());
+    }
+
+    #[test]
+    fn shift_y_with_several_branches_asks_and_enter_copies_the_chosen_one() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        select_subject(&mut h, "base"); // main and origin/main
+        h.press(Key::Y, Modifiers::SHIFT);
+        assert!(h.copied.is_empty(), "nothing is copied before choosing");
+        assert!(matches!(h.app.picker.as_ref().map(|p| &p.kind), Some(PickerKind::CopyBranch(n)) if n == &["main", "origin/main"]));
+        // Other keys go to the picker, not to the main screen.
+        h.press(Key::J, Modifiers::NONE);
+        h.press(Key::Enter, Modifiers::NONE);
+        assert_eq!(h.copied, ["origin/main"], "j moved to the second entry");
+        assert_eq!(h.app.status, "Copied: origin/main");
+        assert!(h.app.picker.is_none());
+
+        h.press(Key::Y, Modifiers::SHIFT);
+        h.press(Key::Escape, Modifiers::NONE);
+        assert!(h.app.picker.is_none());
+        assert_eq!(h.copied.len(), 1, "Esc copies nothing");
+    }
+
+    #[test]
+    fn shift_y_on_a_commit_without_a_branch_only_says_so_and_plain_y_still_copies_the_hash() {
+        let f = fixture();
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+        commit(&f.work, "middle");
+        commit(&f.work, "tip");
+        h.press(Key::R, Modifiers::NONE);
+        h.settle("reloaded", |a| has_subject(a, "tip"));
+        select_subject(&mut h, "middle");
+        h.press(Key::Y, Modifiers::SHIFT);
+        assert_eq!(h.app.status, "No branch on this commit");
+        assert!(h.copied.is_empty() && h.app.picker.is_none());
+
+        h.press(Key::Y, Modifiers::NONE);
+        assert_eq!(h.copied.len(), 1);
+        assert_eq!(h.copied[0].len(), 40, "y copies the commit hash");
     }
 
     #[test]
