@@ -1,5 +1,6 @@
 use crate::config::{self, Config, Dirs, Theme};
 use crate::git::parse::{Commit, RefLabel};
+use crate::git::{CancelToken, GitError};
 use crate::git::refs::{Branch, BranchKind};
 use crate::graph::{GraphRow, Layout};
 use crate::job::{Job, JobKind, JobOutput, JobRunner};
@@ -52,6 +53,8 @@ pub struct App {
     loading: bool,
     /// A repository-changing operation in progress (only one at a time).
     op: Option<String>,
+    /// Stops the running fetch / pull (Ctrl+C).
+    cancel: Option<CancelToken>,
     picker: Option<ActivePicker>,
     help_open: bool,
     /// The diff area under the graph; None while it is closed (nothing is loaded then).
@@ -123,6 +126,7 @@ impl App {
             has_more: false,
             loading: false,
             op: None,
+            cancel: None,
             picker: None,
             help_open: false,
             diff: None,
@@ -308,13 +312,26 @@ impl App {
         if self.is_busy() {
             return;
         }
+        let cancel = CancelToken::new();
         let (name, status, job) = match kind {
-            JobKind::Fetch => ("fetch", "Fetching...", Job::Fetch { repo }),
-            _ => ("pull", "Pulling...", Job::Pull { repo }),
+            JobKind::Fetch => ("fetch", "Fetching...", Job::Fetch { repo, cancel: cancel.clone() }),
+            _ => ("pull", "Pulling...", Job::Pull { repo, cancel: cancel.clone() }),
         };
-        self.status = status.to_string();
+        self.status = if CancelToken::SUPPORTED { format!("{status} (Ctrl+C to cancel)") } else { status.to_string() };
         self.op = Some(name.to_string());
+        self.cancel = Some(cancel);
         self.runner.spawn(Some(self.generation), job);
+    }
+
+    /// Ctrl+C: stops the running fetch / pull. The job then ends with `Cancelled`.
+    fn cancel_remote_op(&mut self) {
+        if !CancelToken::SUPPORTED || !matches!(self.op.as_deref(), Some("fetch" | "pull")) {
+            return;
+        }
+        if let Some(c) = &self.cancel {
+            c.cancel();
+            self.status = "Cancelling...".to_string();
+        }
     }
 
     /// Reports a running operation in the status bar; true if one is running.
@@ -556,6 +573,13 @@ impl App {
                     self.reload();
                 }
                 Err(e) => match res.kind {
+                    JobKind::Fetch | JobKind::Pull if matches!(e, GitError::Cancelled) => {
+                        // Asked for by the user: not an error, but the repository may have changed.
+                        let what = if res.kind == JobKind::Fetch { "Fetch" } else { "Pull" };
+                        self.op = None;
+                        self.status = format!("{what} cancelled");
+                        self.reload();
+                    }
                     JobKind::Checkout | JobKind::Fetch | JobKind::Pull => {
                         let what = match res.kind {
                             JobKind::Checkout => "Checkout",
@@ -657,6 +681,13 @@ impl App {
                 m.surrender_focus(id);
             }
         });
+        // Ctrl+C reaches egui as `Event::Copy` (measured on X11: no `Key(C)` press); a `Key` press is accepted too.
+        let cancel = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Copy)) || (i.modifiers.ctrl && i.key_pressed(egui::Key::C))
+        });
+        if cancel {
+            self.cancel_remote_op();
+        }
         let (repo_picker, branch_picker, reload, esc, fetch, pull, show_help, toggle_diff, step) = ui.input(|i| {
             (
                 i.modifiers.ctrl && i.key_pressed(egui::Key::P),
@@ -1132,6 +1163,58 @@ mod tests {
         assert!(h.app.error.is_none());
         // fetch alone leaves the checked out branch where it was
         assert!(!h.app.commits.iter().any(|c| c.subject == "from peer" && c.is_head()));
+    }
+
+    /// A git:// server that accepts connections and never answers, like a network that went silent.
+    /// The receiver gets a message for every connection git makes.
+    #[cfg(unix)]
+    fn silent_server() -> (u16, std::sync::mpsc::Receiver<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+                let _ = tx.send(());
+            }
+        });
+        (port, rx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cancels_a_fetch_that_never_gets_an_answer() {
+        use std::time::Duration;
+        let f = fixture();
+        let (port, connected) = silent_server();
+        git(&f.work, &["remote", "add", "silent", &format!("git://127.0.0.1:{port}/x.git")]);
+        let mut h = Harness::new(&f.dirs, Some(f.work.clone()));
+        h.settle("history loaded", |a| !a.commits.is_empty());
+
+        // Nothing is running: Ctrl+C is not a command.
+        let before = h.app.status.clone();
+        h.frame(vec![Event::Copy]);
+        assert_eq!(h.app.status, before);
+
+        h.press(Key::F, Modifiers::NONE);
+        assert!(h.app.status.contains("Ctrl+C to cancel"), "{}", h.app.status);
+        connected.recv_timeout(Duration::from_secs(20)).expect("git connected to the silent server");
+        assert!(h.app.op.is_some(), "still running while the server is silent");
+
+        // Ctrl+C arrives as `Event::Copy` (measured on X11).
+        h.frame(vec![Event::Copy]);
+        assert_eq!(h.app.status, "Cancelling...");
+        h.settle("fetch cancelled", |a| a.op.is_none() && a.status == "Fetch cancelled");
+        assert!(h.app.error.is_none(), "cancelling is not an error: {:?}", h.app.error);
+        h.settle("graph reloaded", |a| !a.commits.is_empty() && !a.loading);
+
+        // A new fetch can be started afterwards.
+        h.press(Key::F, Modifiers::NONE);
+        assert!(h.app.op.is_some());
+        connected.recv_timeout(Duration::from_secs(20)).expect("second connection");
+        h.frame(vec![Event::Copy]);
+        h.settle("second fetch cancelled", |a| a.op.is_none() && a.status == "Fetch cancelled");
     }
 
     #[test]

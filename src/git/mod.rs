@@ -9,6 +9,7 @@ pub mod refs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug)]
 pub enum GitError {
@@ -16,6 +17,8 @@ pub enum GitError {
     NotFound,
     Spawn(io::Error),
     Failed { code: Option<i32>, stderr: String },
+    /// Stopped on request (see `CancelToken`); not a failure.
+    Cancelled,
 }
 
 impl std::fmt::Display for GitError {
@@ -23,6 +26,7 @@ impl std::fmt::Display for GitError {
         match self {
             GitError::NotFound => write!(f, "git was not found. Add git to PATH."),
             GitError::Spawn(e) => write!(f, "failed to run git: {e}"),
+            GitError::Cancelled => write!(f, "cancelled"),
             GitError::Failed { code, stderr } if stderr.trim().is_empty() => match code {
                 Some(c) => write!(f, "git exited with code {c}"),
                 None => write!(f, "git was terminated by a signal"),
@@ -76,15 +80,86 @@ impl GitError {
     }
 }
 
+/// Lets the UI stop a running git command. Clones share one state: the job's thread registers the
+/// child's process group while it runs, and `cancel` (called from the UI thread) signals that group.
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<Mutex<CancelState>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    /// Process group (= session) of the running child; the child leads its own session (`setsid`).
+    pgid: Option<u32>,
+}
+
+impl CancelToken {
+    /// False where cancelling is not implemented (Windows); the UI then neither offers nor handles it.
+    pub const SUPPORTED: bool = cfg!(unix);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CancelState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks the running command to stop (SIGTERM to its whole session: git and the ssh it started).
+    /// A command that has not started yet will not start.
+    pub fn cancel(&self) {
+        let mut s = self.state();
+        s.cancelled = true;
+        if let Some(pgid) = s.pgid {
+            terminate_group(pgid);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state().cancelled
+    }
+
+    /// Registers the child; if cancel was requested in the meantime, stops it right away.
+    fn attach(&self, pgid: u32) {
+        let mut s = self.state();
+        s.pgid = Some(pgid);
+        if s.cancelled {
+            terminate_group(pgid);
+        }
+    }
+
+    fn detach(&self) {
+        self.state().pgid = None;
+    }
+}
+
+#[cfg(unix)]
+fn terminate_group(pgid: u32) {
+    // SAFETY: plain syscall; a negative pid addresses the process group.
+    unsafe {
+        libc::kill(-(pgid as i32), libc::SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_group(_pgid: u32) {}
+
 pub trait Git: Send + Sync {
     /// Runs git in `repo` and returns stdout on exit code 0.
-    fn run(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitError>;
+    fn run(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        self.run_with(repo, args, None)
+    }
+
+    /// Like `run`, but `cancel` can stop the command: the result is then `Err(GitError::Cancelled)`.
+    fn run_with(&self, repo: &Path, args: &[&str], cancel: Option<&CancelToken>) -> Result<Vec<u8>, GitError>;
 }
 
 pub struct CliGit;
 
 impl Git for CliGit {
-    fn run(&self, repo: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    fn run_with(&self, repo: &Path, args: &[&str], cancel: Option<&CancelToken>) -> Result<Vec<u8>, GitError> {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Err(GitError::Cancelled);
+        }
         let mut cmd = Command::new("git");
         cmd.args(args)
             .current_dir(repo)
@@ -93,7 +168,9 @@ impl Git for CliGit {
             // Japanese locale is unverified (none was installed where this was written).
             .env("LC_MESSAGES", "C")
             .env_remove("LANGUAGE")
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -102,15 +179,25 @@ impl Git for CliGit {
         }
         #[cfg(unix)]
         detach_from_terminal(&mut cmd);
-        let out = cmd.output().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 GitError::NotFound
             } else {
                 GitError::Spawn(e)
             }
         })?;
+        if let Some(c) = cancel {
+            c.attach(child.id());
+        }
+        let out = child.wait_with_output().map_err(GitError::Spawn);
+        if let Some(c) = cancel {
+            c.detach();
+        }
+        let out = out?;
         if out.status.success() {
             Ok(out.stdout)
+        } else if cancel.is_some_and(|c| c.is_cancelled()) {
+            Err(GitError::Cancelled)
         } else {
             Err(GitError::Failed {
                 code: out.status.code(),
@@ -214,6 +301,49 @@ mod tests {
         let own_session = own.rsplit_once(')').unwrap().1.split_whitespace().nth(3).unwrap();
         assert_ne!(fields[3], own_session, "git shares the caller's session: {stat}");
         assert_eq!(fields[4], "0", "git has a controlling terminal: {stat}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_stops_the_command_and_what_it_started() {
+        use std::time::{Duration, Instant};
+        let d = init_repo();
+        let token = CancelToken::new();
+        let t = token.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            t.cancel();
+        });
+        let started = Instant::now();
+        // The alias runs `sleep` in a shell started by git. If only git were stopped, `sleep` would keep the
+        // output pipe open and this call would not return until it ends.
+        let r = CliGit.run_with(d.path(), &["-c", "alias.slow=!sleep 30", "slow"], Some(&token));
+        canceller.join().unwrap();
+        assert!(matches!(r, Err(GitError::Cancelled)), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_cancelled_before_it_starts_does_not_run() {
+        let d = init_repo();
+        let token = CancelToken::new();
+        token.cancel();
+        let r = CliGit.run_with(d.path(), &["-c", "alias.mark=!touch ran", "mark"], Some(&token));
+        assert!(matches!(r, Err(GitError::Cancelled)), "{r:?}");
+        assert!(!d.path().join("ran").exists());
+    }
+
+    #[test]
+    fn a_token_that_is_not_cancelled_changes_nothing() {
+        let d = init_repo();
+        let token = CancelToken::new();
+        let out = CliGit.run_with(d.path(), &["rev-parse", "--is-inside-work-tree"], Some(&token)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "true");
+        assert!(matches!(CliGit.run_with(d.path(), &["no-such-command"], Some(&token)), Err(GitError::Failed { .. })));
+        // Cancelling after the command has finished is harmless.
+        token.cancel();
+        assert!(!GitError::Cancelled.is_auth());
     }
 
     #[test]

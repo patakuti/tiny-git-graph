@@ -5,7 +5,7 @@ use crate::git::log::{load_page, Page};
 use crate::git::ops::{self, PullOutcome};
 use crate::git::parse::{FileChange, FileDiff};
 use crate::git::refs::{checkout, list_branches, Branch};
-use crate::git::{CliGit, Git, GitError};
+use crate::git::{CancelToken, CliGit, Git, GitError};
 use crate::repos;
 use eframe::egui;
 use std::path::PathBuf;
@@ -22,8 +22,9 @@ pub enum Job {
     LoadFileDiff { repo: PathBuf, id: String, file: FileChange },
     /// `locals` are the local branch names known when the picker was opened.
     Checkout { repo: PathBuf, branch: Branch, locals: Vec<String> },
-    Fetch { repo: PathBuf },
-    Pull { repo: PathBuf },
+    /// `cancel` stops the running git command (Ctrl+C).
+    Fetch { repo: PathBuf, cancel: CancelToken },
+    Pull { repo: PathBuf, cancel: CancelToken },
     ScanRepos { roots: Vec<PathBuf>, extra: Vec<PathBuf>, depth: usize },
     CheckGit,
 }
@@ -123,8 +124,8 @@ fn run(git: &dyn Git, job: Job) -> Result<JobOutput, GitError> {
             diff::file_diff(git, &repo, &id, &file).map(|d| JobOutput::FileDiff { id, path: file.path, diff: d })
         }
         Job::Checkout { repo, branch, locals } => checkout(git, &repo, &branch, &locals).map(JobOutput::Switched),
-        Job::Fetch { repo } => ops::fetch(git, &repo).map(JobOutput::OpDone),
-        Job::Pull { repo } => ops::pull(git, &repo).map(|o| match o {
+        Job::Fetch { repo, cancel } => ops::fetch(git, &repo, Some(&cancel)).map(JobOutput::OpDone),
+        Job::Pull { repo, cancel } => ops::pull(git, &repo, Some(&cancel)).map(|o| match o {
             PullOutcome::FastForwarded => JobOutput::OpDone("Pulled (fast-forward)".to_string()),
             PullOutcome::UpToDate => JobOutput::OpDone("Already up to date".to_string()),
             PullOutcome::NoUpstream => JobOutput::OpSkipped(
