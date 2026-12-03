@@ -45,7 +45,8 @@ tgg [path-to-repository]
 
 - The path may be anywhere inside a repository; the nearest ancestor containing `.git` is used.
 - Without an argument the last opened repository is restored; if there is none, the repository picker opens.
-- The repository picker scans `~/CCROOT` by default. Set `roots` in [`config.toml`](#configuration) to the folders that hold your repositories.
+- No folder is searched for repositories until you name it. Create [`config.toml`](#configuration) with the folders that hold
+  your repositories, for example `roots = ["~/src"]`, and restart tgg.
 
 ## Keys
 
@@ -130,7 +131,7 @@ Tags are not included.
 `config.toml` (see [Files](#files) for its location) is optional:
 
 ```toml
-roots = ["~/src", "D:/work"]   # scanned for repositories (default: ["~/CCROOT"])
+roots = ["~/src", "D:/work"]   # scanned for repositories (default: none)
 repos = ["~/dotfiles"]         # registered directly
 scan_depth = 3                 # folder levels below each root
 page_size = 500                # commits loaded per git log call (50-5000)
@@ -153,7 +154,7 @@ Out-of-range numbers are clamped. Key bindings are not configurable yet.
 | `repos.toml` (repository list cache) | `~/.cache/tgg/` | `%LOCALAPPDATA%\tgg\cache\` |
 | `error.log`, `fonts-debug.log` | next to `state.toml` | next to `state.toml` |
 
-The repository list is only rescanned with `Ctrl+R` in the repository picker.
+The repository list is cached. It is rescanned with `Ctrl+R` in the repository picker, and at startup while it is empty.
 Set `TGG_HOME=<dir>` to keep `config.toml`, `state.toml` and `repos.toml` in one folder (handy for trying tgg without touching real settings).
 
 ## Limitations
