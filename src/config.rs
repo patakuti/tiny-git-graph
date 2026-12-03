@@ -44,7 +44,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            roots: vec!["~/CCROOT".to_string()],
+            roots: Vec::new(),
             repos: Vec::new(),
             scan_depth: 3,
             page_size: 500,
@@ -150,6 +150,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (c, err) = load(&d.path().join("nope.toml"));
         assert_eq!(c, Config::default());
+        assert!(c.roots.is_empty(), "no folder is searched unless the user names it");
         assert!(err.is_none());
     }
 

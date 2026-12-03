@@ -218,7 +218,8 @@ impl App {
             app.error = Some(format!("Invalid config, using defaults: {e}"));
         }
         app.runner.spawn(None, Job::CheckGit);
-        if cached.is_none() {
+        // An empty list is scanned again: it is what is cached before `roots` has been set up.
+        if app.repo_list.is_empty() {
             app.start_scan();
         }
 
@@ -395,11 +396,18 @@ impl App {
             .collect()
     }
 
+    /// Where the user has to edit the settings, as shown in messages.
+    fn config_label(&self) -> String {
+        self.dirs.as_ref().map_or_else(|| "config.toml".to_string(), |d| self.short_path(&d.config))
+    }
+
     fn repo_picker_note(&self) -> Option<String> {
         if self.scanning {
             Some("Scanning for repositories...".into())
+        } else if self.config.roots.is_empty() && self.config.repos.is_empty() {
+            Some(format!("No folders to search. Set `roots` in {}, then restart tgg.", self.config_label()))
         } else {
-            Some("No repositories found. Set `roots` in config.toml.".into())
+            Some(format!("No repositories found. Check `roots` in {}.", self.config_label()))
         }
     }
 
@@ -1202,6 +1210,25 @@ mod tests {
         assert!(!h.app.scanning);
         assert!(f.dirs.cache.exists(), "scan result is cached");
         h.settle("picker filled", |a| matches!(&a.picker, Some(ActivePicker { kind: PickerKind::Repo(p), .. }) if p.len() == 2));
+    }
+
+    #[test]
+    fn without_roots_nothing_is_searched_until_they_are_set_and_tgg_restarted() {
+        let f = fixture();
+        let configured = std::fs::read_to_string(&f.dirs.config).unwrap();
+        std::fs::remove_file(&f.dirs.config).unwrap();
+
+        let mut h = Harness::new(&f.dirs, None);
+        h.settle("empty scan", |a| !a.scanning);
+        assert!(h.app.repo_list.is_empty());
+        let note = h.app.repo_picker_note().unwrap();
+        assert!(note.starts_with("No folders to search. Set `roots` in "), "{note}");
+        assert!(note.contains("config.toml"), "{note}");
+
+        // The empty result is cached, but must not keep the new roots from being searched.
+        std::fs::write(&f.dirs.config, configured).unwrap();
+        let mut h2 = Harness::new(&f.dirs, None);
+        h2.settle("scan result", |a| a.repo_list.len() == 2);
     }
 
     #[test]

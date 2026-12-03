@@ -3,6 +3,9 @@ name = "tiny-git-graph"
 version = "0.1.0"
 edition = "2021"
 description = "A lightweight keyboard-driven Git graph client"
+license = "MIT"
+repository = "https://github.com/patakuti/tiny-git-graph"
+rust-version = "1.95"
 
 [[bin]]
 name = "tgg"
