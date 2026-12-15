@@ -229,14 +229,16 @@ pub mod testutil {
     use super::*;
     use tempfile::TempDir;
 
+    /// A git command in `dir` with a fixed identity, for tests that expect it to fail.
+    pub fn command(dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "user.name=Test", "-c", "user.email=t@example.com"]).args(args).current_dir(dir);
+        cmd
+    }
+
     /// Runs git in `dir` with a fixed identity; panics on failure.
     pub fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .args(["-c", "user.name=Test", "-c", "user.email=t@example.com"])
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
+        let out = command(dir, args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     }

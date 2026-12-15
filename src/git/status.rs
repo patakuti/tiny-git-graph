@@ -166,7 +166,8 @@ mod tests {
         git(&s.work, &["switch", "-q", "main"]);
         std::fs::write(s.work.join("f"), "main\n").unwrap();
         git(&s.work, &["commit", "-q", "-am", "main"]);
-        let _ = std::process::Command::new("git").args(["merge", "other"]).current_dir(&s.work).output().unwrap();
+        // The merge stops at the conflict (non-zero exit). It needs an identity to get that far.
+        let _ = command(&s.work, &["merge", "other"]).output().unwrap();
         assert_eq!(status(&s).conflicted, 1);
     }
 }
