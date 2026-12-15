@@ -29,7 +29,15 @@ No staging, committing, stashing, merging or rebasing: that is left to your agen
 
 ## Install
 
-Needs `git` on PATH and Rust 1.95 or newer. Runs on Linux (verified on Ubuntu) and Windows; macOS is not supported (untested).
+Needs `git` on PATH. Runs on Linux (verified on Ubuntu) and Windows; macOS is not supported (untested).
+
+Download the archive for your OS from the [latest release](https://github.com/patakuti/tiny-git-graph/releases/latest) and unpack it:
+
+- **Linux** (Ubuntu 22.04 or newer): `tar xzf tgg-*-linux.tar.gz`, then run `tgg`.
+- **Windows**: unzip `tgg-*-windows.zip`, then run `tgg.exe`. The executable is not signed, so Windows SmartScreen may warn:
+  choose "More info", then "Run anyway".
+
+Or build from source with Rust 1.95 or newer:
 
 ```
 cargo install --locked --git https://github.com/patakuti/tiny-git-graph
@@ -76,5 +84,5 @@ cargo install --locked --git https://github.com/patakuti/tiny-git-graph
 
 Dependencies keep their own licenses. Among them, [nucleo-matcher](https://crates.io/crates/nucleo-matcher) is under
 MPL-2.0, and the default fonts embedded through [epaint_default_fonts](https://crates.io/crates/epaint_default_fonts)
-include fonts under the SIL Open Font License 1.1 and the Ubuntu Font Licence 1.0. Check these terms if you
-redistribute binaries.
+include fonts under the SIL Open Font License 1.1 and the Ubuntu Font Licence 1.0.
+The release archives include all notices in `THIRD-PARTY-LICENSES.txt`.
