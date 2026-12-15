@@ -20,7 +20,7 @@ pub fn find_root(path: &Path) -> Option<PathBuf> {
 
 /// On Windows `canonicalize` returns `\\?\C:\...`; drop the prefix so paths read normally and
 /// match the ones typed in the config. UNC (`\\?\UNC\...`) and other forms are left alone.
-fn strip_verbatim(p: &Path) -> PathBuf {
+pub fn strip_verbatim(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
@@ -116,8 +116,8 @@ mod tests {
         mkrepo(&r.join(".hidden/x"));
         mkrepo(&r.join("node_modules/y"));
         let found = discover(&[r.to_path_buf()], &[], 3);
-        let rel: Vec<_> = found.iter().map(|p| p.strip_prefix(r).unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(rel, vec!["a", "g/b", "g/h/c"]);
+        let rel: Vec<_> = found.iter().map(|p| p.strip_prefix(r).unwrap().to_path_buf()).collect();
+        assert_eq!(rel, vec![PathBuf::from("a"), Path::new("g").join("b"), Path::new("g").join("h").join("c")]);
     }
 
     #[test]

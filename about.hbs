@@ -1,0 +1,16 @@
+Third-party software in tiny-git-graph (tgg)
+============================================
+
+tgg includes the following Rust crates. The source of each is available at the link next to its name.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}  https://crates.io/crates/{{crate.name}}/{{crate.version}}
+{{/each}}
+
+{{{text}}}
+{{/each}}
