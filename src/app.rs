@@ -1094,7 +1094,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = crate::repos::strip_verbatim(&tmp.path().canonicalize().unwrap());
         let proj = root.join("proj");
         std::fs::create_dir_all(&proj).unwrap();
         git(&proj, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
